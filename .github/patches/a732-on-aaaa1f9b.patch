@@ -1,0 +1,284 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index 0fedeee..d94de94 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -12,6 +12,7 @@
+ extern "C" {
+ #endif
+ 
++#define NM_AIR_CHIP_ADRENO_732      UINT32_C(0x43030b00) /* Mesa FD735 */
+ #define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
+ #define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)
+ #define NM_AIR_CABI_VERSION         UINT32_C(5) /* v5: NmAirFuncConstValue 32-byte data[32] for 64-bit/bfloat FCs */
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index dfc58fa..ab9bee7 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -231,7 +231,7 @@ extern "C" {
+ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
+     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
+     *out_compiler = nullptr;
+-    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
++    if (chip_id != NM_AIR_CHIP_ADRENO_732 && chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
+         return NM_AIR_ERR_UNSUPPORTED_CHIP;
+     }
+ 
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 45afffa..03b108e 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -1004,6 +1004,15 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         }
+     }
+ 
++    if ((entry.stage == AirStage::Vertex || entry.stage == AirStage::Fragment) &&
++        v->constlen > 252u && !key.safe_constlen) {
++        key.safe_constlen = 1;
++        struct ir3_shader_variant *v_safe_cl =
++            ir3_shader_get_variant(shader, &key, false, opts.capture_disasm, nullptr, nullptr);
++        if (v_safe_cl && v_safe_cl->bin && v_safe_cl->info.size > 0 && v_safe_cl->info.sizedwords > 0) {
++            v = v_safe_cl;
++        }
++    }
+     res.ir3_bytes.resize(v->info.size);
+     std::memcpy(res.ir3_bytes.data(), v->bin, v->info.size);
+ 
+diff --git a/cpp/pm4-a740/include/pm4_a740/gmem_a740.h b/cpp/pm4-a740/include/pm4_a740/gmem_a740.h
+index 6c1adfe..d28c88b 100644
+--- a/cpp/pm4-a740/include/pm4_a740/gmem_a740.h
++++ b/cpp/pm4-a740/include/pm4_a740/gmem_a740.h
+@@ -18,6 +18,9 @@
+ extern "C" {
+ #endif
+ 
++#define NM_A732_SYSMEM_COLOR_CCU_OFFSET (UINT32_C(3) * UINT32_C(256) * UINT32_C(1024))
++#define NM_A732_GMEM_COLOR_CCU_OFFSET   (NM_ADRENO732_GMEM_BYTES - UINT32_C(3) * UINT32_C(8192))
++#define NM_A732_GMEM_USABLE_BYTES       NM_A732_GMEM_COLOR_CCU_OFFSET
+ #define NM_A740_GMEM_TOTAL_BYTES        UINT32_C(0x00300000) /* 3 MiB */
+ #define NM_A740_GMEM_COLOR_CCU_OFFSET   UINT32_C(0x002F4000) /* 3 MiB - 6 * 8 KiB */
+ #define NM_A740_GMEM_USABLE_BYTES       UINT32_C(0x002F4000)
+@@ -33,6 +36,14 @@ extern "C" {
+ #define NM_A750_GMEM_USABLE_BYTES       UINT32_C(0x002AC000)
+ #define NM_A750_SYSMEM_VPC_ATTR_SIZE    UINT32_C(0x00020000)
+ #define NM_A750_SYSMEM_VPC_ATTR_OFFSET  UINT32_C(0x001E0000)
++static inline uint32_t nm_adreno_gmem_color_ccu_offset(uint32_t chip_id) {
++    switch (chip_id) {
++        case NM_ADRENO732_CHIP_ID: return NM_A732_GMEM_COLOR_CCU_OFFSET;
++        case NM_ADRENO740_CHIP_ID: return NM_A740_GMEM_COLOR_CCU_OFFSET;
++        case NM_ADRENO750_CHIP_ID: return NM_A750_GMEM_COLOR_CCU_OFFSET;
++        default: return NM_A740_GMEM_COLOR_CCU_OFFSET;
++    }
++}
+ #define NM_A740_TILE_ALIGN_W            UINT32_C(96)
+ #define NM_A740_TILE_ALIGN_H            UINT32_C(32)
+ #define NM_A740_TILE_MAX_W              UINT32_C(2016)
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 94c1705..c6b8fe0 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -318,6 +318,7 @@ public:
+     // (Mesa tu_cmd_buffer.cc:5908-5960, 6182-6215): WFI + CACHE_INVALIDATE7 + WFI
+     // (zero CCU_CLEAN_COLOR, zero DDR flush).
+     NmEmitStatus emit_a740_gmem_fb_fetch_barrier();
++    [[nodiscard]] uint32_t sysmem_color_ccu_offset() const;
+ 
+     // A740 final-segment end-of-submit sync (pairs with NativeAdrenoRing::emitFramedFence which
+     // already executes CCU_INVALIDATE_DEPTH + CCU_INVALIDATE_COLOR + BV/BR CACHE_CLEAN + IRQ):
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index faee51e..df57032 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -3125,7 +3125,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 // memoryless/transient color attachment run faster in SYSMEM + 3 MiB CCU
+                                 // than replaying across 5..30+ GMEM tiles (closes R5 barrier-hoist gap).
+                                 const bool a740_high_tile_color_early =
+-                                    limits.chip_id == NM_ADRENO740_CHIP_ID &&
++                                    (limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO732_CHIP_ID) &&
+                                     !has_scissor_cmd && (plan.total_tiles > 4u) &&
+                                     (early_draw_count >= 1u) &&
+                                     any_persistent_color && !has_transient_color &&
+@@ -4572,7 +4572,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         const uint32_t post_color_tile_limit =
+                             a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr) ? 1u : 4u;
+                         const bool a740_high_tile_color_demote =
+-                            limits.chip_id == NM_ADRENO740_CHIP_ID &&
++                            (limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO732_CHIP_ID) &&
+                             !post_a740_gmem_clear_ubwc &&
+                             !a740_vsc_promote_ok &&
+                             !sPreferGmemTiled1x &&
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+index f92d71e..0721fa0 100644
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -1494,8 +1494,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
+     }
+     const uint32_t tile_align_h = NM_A740_TILE_ALIGN_H;
+     const uint32_t gmem_align = (1u << block_align_shift) * tile_align_w * tile_align_h;
+-    const uint32_t usable_gmem_bytes =
+-        (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES : NM_A740_GMEM_USABLE_BYTES;
++    const uint32_t usable_gmem_bytes = nm_adreno_gmem_color_ccu_offset(chip_id);
+     uint32_t gmem_blocks = usable_gmem_bytes / gmem_align;
+ 
+     uint32_t rem_cpp = cpp_total;
+@@ -1664,8 +1663,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+ 
+         // Bit-exact A740 (0x2F4000) / A750 (0x2AC000, below 6*0xC000 VPC attr buf @ 0x2B8000) GMEM CCU carveout.
+         // Mesa Turnip (tu_cmd_buffer.cc:671,1564-1565,3566-3567) emits these via PKT4, never CRB.
+-        const uint32_t gmem_ccu_offset =
+-            writer.is_a750() ? NM_A750_GMEM_COLOR_CCU_OFFSET : NM_A740_GMEM_COLOR_CCU_OFFSET;
++        const uint32_t gmem_ccu_offset = nm_adreno_gmem_color_ccu_offset(writer.chip_id());
+         const auto ccu_cache = RB_CCU_CACHE_CNTL(
+             A7XX,
+             .depth_offset_hi = 0,
+@@ -2980,7 +2978,7 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
+         .depth_cache_size = CCU_CACHE_SIZE_FULL,
+         .depth_offset = 0,
+         .color_cache_size = CCU_CACHE_SIZE_FULL,
+-        .color_offset = 0x180000u,
++        .color_offset = writer.sysmem_color_ccu_offset(),
+     );
+     const auto buf_sys = RB_BUFFER_CNTL(
+         A7XX,
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index 5aa3b6f..8478ac2 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -1742,17 +1742,18 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+     // 2. Adreno 740 (0x43050a01) / Adreno 750 (0x43051401) static non-context & magic registers
+     //    via PKT4 IMMEDIATELY after WFI (Mesa freedreno_devices.py FD740 / FD750 raw_magic_regs).
+     const bool a750 = is_a750();
++    const bool a732 = (chip_id() == NM_ADRENO732_CHIP_ID);
+     const struct fd_reg_pair static_pkt4[] = {
+         RB_CCU_CNTL(
+             A7XX,
+             .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
+             .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
+         ),
+-        UCHE_CACHE_WAYS(A7XX, .dword = a750 ? 0x00000000u : 0x00040004u),
++        UCHE_CACHE_WAYS(A7XX, .dword = (a732 || a750) ? 0x00000000u : 0x00040004u),
+         A6XX_TPL1_DBG_ECO_CNTL(.linear_mipmap_fallback_in_blocks = true, .dword = 0x11100000u),
+         // Preserve 0x000c0700 (TP_UBWC_FLAG_HINT | bit 19) on Adreno 750 so TPL1
+         // and BLIT_OP_SCALE match RB_CMP_DBG_ECO_CNTL bit 19 when decoding UBWC 4.0 flag buffers.
+-        A6XX_TPL1_DBG_ECO_CNTL1(.dword = a750 ? 0x000c0700u : 0x00000724u),
++        A6XX_TPL1_DBG_ECO_CNTL1(.dword = a750 ? 0x000c0700u : (a732 ? 0x00040724u : 0x00000724u)),
+         A6XX_SP_CHICKEN_BITS(.eolm_enable = true, .dword = a750 ? 0x10000400u : 0x10001400u),
+         SP_CHICKEN_BITS_1(A7XX, .dword = a750 ? 0x00400000u : 0x00400400u),
+         SP_CHICKEN_BITS_2(A7XX, .dword = a750 ? 0x00431800u : 0x00430800u),
+@@ -1770,7 +1771,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+         A6XX_SP_NC_MODE_CNTL_2(.dword = 0u),
+         A6XX_SP_PERFCTR_SHADER_MASK(.dword = 0x3fu),
+         GRAS_DBG_ECO_CNTL(A7XX, .dword = 0x00004800u),
+-        A6XX_RB_DBG_ECO_CNTL(.dword = a750 ? 0x00000001u : 0u),
++        A6XX_RB_DBG_ECO_CNTL(.dword = (a732 || a750) ? 0x00000001u : 0u),
+         A6XX_RB_RBP_CNTL(.dword = 0u),
+         RB_CCU_DBG_ECO_CNTL(A7XX, .dword = a750 ? 0x02082000u : 0x02080000u),
+         RB_UNKNOWN_8E09(A7XX, .dword = 0x7u),
+@@ -1958,6 +1959,10 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+     return NM_EMIT_OK;
+ }
+ 
++uint32_t IbWriter::sysmem_color_ccu_offset() const {
++    return chip_id() == NM_ADRENO732_CHIP_ID ? NM_A732_SYSMEM_COLOR_CCU_OFFSET : 0x180000u;
++}
++
+ NmEmitStatus IbWriter::emit_a750_vpc_attr_buf(bool gmem, bool already_both_threads) {
+     if (!is_a750()) {
+         return NM_EMIT_OK;
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 0dd209b..fe694d2 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -1227,7 +1227,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         .depth_cache_size = CCU_CACHE_SIZE_FULL,
+         .depth_offset = 0,
+         .color_cache_size = CCU_CACHE_SIZE_FULL,
+-        .color_offset = 0x180000u,
++        .color_offset = writer.sysmem_color_ccu_offset(),
+     );
+     // All targets in SYSMEM (golden sub1:3077 RB_BUFFER_CNTL = 0x3ff).
+     const auto buf_cntl = RB_BUFFER_CNTL(
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 973604d..2e042c2 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -30862,6 +30862,7 @@ static inline Class nm_v2_device_superclass(void) {
+ 
+ - (NSString *)name {
+     NMV2DeviceState *st = nm_v2_state(self);
++    if (st && st->_devInfo.chip_id == NM_ADRENO732_CHIP_ID) return @"Qualcomm Adreno 732 (NativeMetal V2)";
+     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
+         ? @"Qualcomm Adreno 750 (NativeMetal V2)"
+         : @"Qualcomm Adreno 740 (NativeMetal V2)";
+@@ -30910,6 +30911,7 @@ static inline Class nm_v2_device_superclass(void) {
+ - (uint64_t)featureProfile { return 10002; }
+ - (NSString *)productName {
+     NMV2DeviceState *st = nm_v2_state(self);
++    if (st && st->_devInfo.chip_id == NM_ADRENO732_CHIP_ID) return @"Qualcomm Adreno 732";
+     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
+         ? @"Qualcomm Adreno 750"
+         : @"Qualcomm Adreno 740";
+diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
+index ce29e9f..640da4d 100644
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -4,21 +4,22 @@
+ 
+ use native_metal_schema::{
+     is_supported_adreno_chip, visibility_flags, ImageLayout, NmResourceDescriptor, PixelFormat,
+-    ADRENO740_CHIP_ID, ADRENO740_LINEAR_ALIGN_BGRA8, ADRENO740_LINEAR_ALIGN_RGBA16F,
++    ADRENO732_CHIP_ID, ADRENO732_GMEM_BYTES, ADRENO740_CHIP_ID, ADRENO740_LINEAR_ALIGN_BGRA8, ADRENO740_LINEAR_ALIGN_RGBA16F,
+     ADRENO750_CHIP_ID, GOP_SCANOUT_HEIGHT, GOP_SCANOUT_STRIDE_BYTES, GOP_SCANOUT_WIDTH,
+ };
+ 
+ /// Adreno 740 (`0x43050a01`, FD740) / Adreno 750 (`0x43051401`, FD750) GMEM hardware constants
+ /// locked to Mesa `85fda3b36405` (`freedreno_devices.py`, `tu_pass.cc:748-835`, `fd6_gmem_cache.h`).
++pub const ADRENO732_GMEM_USABLE_BYTES: u32 = ADRENO732_GMEM_BYTES - 3 * 8 * 1024; // 1.5 MiB - 24 KiB color CCU @ 0x17A000
+ pub const ADRENO740_GMEM_USABLE_BYTES: u32 = 0x002F_4000; // 3 MiB - 48 KiB color CCU @ 0x2F4000
+ pub const ADRENO750_GMEM_USABLE_BYTES: u32 = 0x002A_C000; // 3 MiB - 6*48 KiB VPC attr buf - 48 KiB color CCU
+ 
+ #[inline]
+ pub const fn gmem_usable_bytes_for_chip(chip_id: u32) -> u32 {
+-    if chip_id == ADRENO750_CHIP_ID {
+-        ADRENO750_GMEM_USABLE_BYTES
+-    } else {
+-        ADRENO740_GMEM_USABLE_BYTES
++    match chip_id {
++        ADRENO732_CHIP_ID => ADRENO732_GMEM_USABLE_BYTES,
++        ADRENO750_CHIP_ID => ADRENO750_GMEM_USABLE_BYTES,
++        _ => ADRENO740_GMEM_USABLE_BYTES,
+     }
+ }
+ pub const ADRENO740_TILE_ALIGN_W: u32 = 96;
+diff --git a/schema/include/native_metal/resource_contract.h b/schema/include/native_metal/resource_contract.h
+index c3a4ab8..f87e565 100644
+--- a/schema/include/native_metal/resource_contract.h
++++ b/schema/include/native_metal/resource_contract.h
+@@ -11,6 +11,8 @@ extern "C" {
+ #endif
+ 
+ /* Locked Adreno 740 / 750 hardware constants */
++#define NM_ADRENO732_CHIP_ID              UINT32_C(0x43030b00)
++#define NM_ADRENO732_GMEM_BYTES           UINT32_C(1572864)
+ #define NM_ADRENO740_CHIP_ID              UINT32_C(0x43050a01)
+ #define NM_ADRENO750_CHIP_ID              UINT32_C(0x43051401)
+ #define NM_ADRENO740_GMEM_BASE            UINT64_C(0x0000000001000000)
+diff --git a/schema/rust/src/resource.rs b/schema/rust/src/resource.rs
+index d528a86..4433edc 100644
+--- a/schema/rust/src/resource.rs
++++ b/schema/rust/src/resource.rs
+@@ -1,12 +1,14 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ use core::mem::{align_of, offset_of, size_of};
+ 
++pub const ADRENO732_CHIP_ID: u32 = 0x4303_0B00;
++pub const ADRENO732_GMEM_BYTES: u32 = 0x18_0000;
+ pub const ADRENO740_CHIP_ID: u32 = 0x4305_0A01;
+ pub const ADRENO750_CHIP_ID: u32 = 0x4305_1401;
+ 
+ #[inline]
+ pub const fn is_supported_adreno_chip(chip_id: u32) -> bool {
+-    chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID
++    matches!(chip_id, ADRENO732_CHIP_ID | ADRENO740_CHIP_ID | ADRENO750_CHIP_ID)
+ }
+ pub const ADRENO740_GMEM_BASE: u64 = 0x0000_0000_0100_0000;
+ pub const ADRENO740_GMEM_BYTES: u32 = 3_145_728;
