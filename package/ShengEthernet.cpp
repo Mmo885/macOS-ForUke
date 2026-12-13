@@ -278,6 +278,8 @@ bool ShengEthernet::start(IOService *provider)
     setProperty("IOBuiltin", true);
     setProperty("IOClassNameOverride", "IO80211Controller");
     if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&interface), false)) return false;
+    interface->setProperty("IOBuiltin", true);
+    interface->setProperty("IOPrimaryInterface", true);
     interface->setProperty("IO80211InterfaceRole", "Infrastructure");
     // The daemons whose profiles allow the original Wi-Fi user client and that open this one.
     interface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd");

@@ -561,6 +561,12 @@ extern "C" void sheng_buttons_probe(void) __attribute__((weak_import));
 extern "C" void sheng_backlight_probe(void) __attribute__((weak_import));
 extern "C" void uke_bluetooth_probe(void) __attribute__((weak_import));
 extern "C" void uke_audio_probe(void) __attribute__((weak_import));
+extern "C" void uke_video_probe(void) __attribute__((weak_import));
+extern "C" void uke_sleep_probe(void) __attribute__((weak_import));
+extern "C" void minimal_appleacm_probe(void) __attribute__((weak_import));
+extern "C" void minimal_applesep_probe(void) __attribute__((weak_import));
+extern "C" void sheng_thermal_probe(void) __attribute__((weak_import));
+extern "C" void sheng_thermal_level_probe(void) __attribute__((weak_import));
 extern "C" volatile int32_t native_keyboard_stats[17] __attribute__((weak_import));
 // [0] the latest busy set, [1..3] matching threads that are not idle, for the diagnostic page (BootLog.c).
 extern "C" {char native_iokit_busy_text[4][192];}
@@ -645,11 +651,17 @@ void native_legacy_display_late_probe(void) {
     if (sheng_battery_probe) sheng_battery_probe();
     if (uke_wpss_probe) uke_wpss_probe();
     if (uke_usb_probe) uke_usb_probe();
+    if (sheng_thermal_probe) sheng_thermal_probe();
     if (sheng_cpufreq_probe) sheng_cpufreq_probe();
+    if (sheng_thermal_level_probe) sheng_thermal_level_probe();
     if (uke_keyboard_probe) uke_keyboard_probe();
     if (sheng_backlight_probe) sheng_backlight_probe();
+    if (uke_sleep_probe) uke_sleep_probe();
     if (uke_bluetooth_probe) uke_bluetooth_probe();
     if (uke_audio_probe) uke_audio_probe();
+    if (uke_video_probe) uke_video_probe();
+    if (minimal_appleacm_probe) minimal_appleacm_probe();
+    if (minimal_applesep_probe) minimal_applesep_probe();
     IOService *display=pendingLegacyDisplay;if(!display){native_legacy_display_checkpoint();return;}pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
     // The IOSurface root service: iOS and iPadOS name it IOCoreSurfaceRoot; macOS leaves it unnamed, so its name is its class,

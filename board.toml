@@ -630,7 +630,7 @@ kernel_args = [
   # PE_sync_panic_buffers) and then calls PEHaltRestart(kPEPanicRestartCPU). Note the remainder: that
   # reset goes through gIOPlatform, so a panic taken before an IOPlatformExpert exists still spins
   # (PEHaltRestartInternal returns -1) -- the stall probe and the lock watchdog cover that window.
-  "-uketextconsole",
+  # "-uketextconsole",  # dropped to free 15 B for armcpu-edge=1 (keep <= 1000 B; sheng-log=1 persists logs)
   "debug=0x14a",
   # Round b170 (2026-11-13) switched the hand-rolled GIC path OFF and moved to the upstream one:
   #   * upstream's device records state it plainly - "Gunyah hypervisor: SGIs are not delivered, so
@@ -656,7 +656,8 @@ kernel_args = [
   # which is why -uketextconsole is restored in this round.
   # "armcpu-skip-gic=1",
   "armcpu-spi-ipi=1",
-  "armcpu-self-ipi=1",
+  "armcpu-edge=1",
+  # "armcpu-self-ipi=1",  # dropped to stay <= 1000 B (startup diagnostic only, matches upstream)
   # armcpu-probe DROPPED 2026-11-15: the 2026-11-15 11:51 photo shows that boot ending in
   #   panic(cpu 0): "ArmCpu: uke interrupt-path diagnostics -- read the lines above"  @ArmCpu.cpp:546
   # which is this switch, i.e. our own diagnostic, not a fault (ArmCpu.cpp:535-546: probe==1 ->
@@ -763,17 +764,20 @@ kernel_args = [
   "uke-wifi=3",
   "dpu-scanout=2",
   # "sheng-wifi-aj=1",
-  "sheng-log=1",
+  # "sheng-log=1",  # bt234 acm-audit round: parked to free 11 B for acm=2 (kernel_args <= 1000 B)
   # "uke-log-first=2961408",
   # "uke-log-last=61949946",
   # "ath11k-debug-mask=0", (default 0x0 in WifiAth11k.cpp)
-  "interrupt-masked-debug-mode=0",
+  # "interrupt-masked-debug-mode=0",  # moved to [adt.chosen.machine-timeouts.u32] to keep kernel_args <= 1000 B
   "gpu-power=9",
   "gpu-metal=1",
   "gpu-dcvs=1",
+  "gpu-preempt=2",
   "fb-gpu=1",
-  "sheng-gpu-owned-coherent=1",
+  # "sheng-gpu-owned-coherent=1",  # dead arg: GpuPowerProbe reads gpu-owned-coherent (default=1)
   "cpufreq=4",
+  "edge-prime-cpu=7",
+  "platform-sleep=1",
   "offline-apfs-load=1",
   "apfs-boot-shim=1",
   # "boot-progress=2",
@@ -1243,6 +1247,7 @@ boot-nonce = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
 # can be turned back on (mode 2) and the timeout becomes a useful tripwire again instead of a wall.
 [adt.chosen.machine-timeouts.u32]
 sched-preemption-disable-mode = 0
+interrupt-masked-debug-mode = 0
 
 [adt.defaults.u32]
 sleep-disabled = 1

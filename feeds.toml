@@ -142,6 +142,11 @@ git = "https://github.com/Allenwdk/ArmCpu.git"
 commit = "87212886526392ed4b25ea1ce7345a6fe82508d8"
 
 [[source]]
+name = "QcomIris"
+kind = "driver"
+local = "drivers/QcomIris"
+
+[[source]]
 name = "XnuPrelink"
 kind = "kit"
 local = "kits/XnuPrelink"

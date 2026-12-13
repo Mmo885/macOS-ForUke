@@ -288,6 +288,12 @@ void nw_wifi_power(int enabled) {
   if (scan_waiting) { scan_waiting = false; scan_ack_pending = true; }
   clear_connection(enabled ? NW_STA_IDLE : NW_STA_OFF); epoch++; lx_shared_spin_unlock(&boundary_lock);
 }
+int nw_wifi_power_pending(void) {
+  lx_shared_spin_lock(&boundary_lock);
+  int pending = radio.pending ? 1 : 0;
+  lx_shared_spin_unlock(&boundary_lock);
+  return pending;
+}
 int nw_wifi_bss_count(void) { lx_shared_spin_lock(&boundary_lock); unsigned count = bss_count; lx_shared_spin_unlock(&boundary_lock); return count; }
 int nw_wifi_bss_get(int index, struct nw_bss_info *out) {
   if (!out) return -EINVAL; lx_shared_spin_lock(&boundary_lock);

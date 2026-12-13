@@ -13,6 +13,7 @@
 // a missing one; absent inputs make configure() fail.
 
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/nvram/IONVRAMController.h>
 #include <IOKit/platform/IOPlatformIO.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
@@ -58,6 +59,73 @@ public:
 };
 
 OSDefineMetaClassAndStructors (ArmDTPlatformIO, IOPlatformIO)
+
+// Volatile RAM-backed IONVRAMController seeded from /chosen/nvram-proxy-data.
+// Allows IODTNVRAM::sync() and user-space writers (e.g. powerd batteryHealth
+// persistent storage and nvram CLI) to succeed during runtime on platforms
+// without dedicated flash NVRAM hardware.
+class ArmDTRamNvramController : public IONVRAMController {
+  OSDeclareDefaultStructors (ArmDTRamNvramController)
+
+private:
+  uint8_t *fBank = nullptr;
+  IOByteCount fSize = 0;
+
+public:
+  bool initWithSeed (const uint8_t *seed, IOByteCount length) {
+    if (!IONVRAMController::init () || seed == nullptr || length == 0 || length > 65536) {
+      return false;
+    }
+    fBank = static_cast<uint8_t *> (IOMallocData (length));
+    if (fBank == nullptr) {
+      return false;
+    }
+    memcpy (fBank, seed, length);
+    fSize = length;
+    return true;
+  }
+
+  void free () override {
+    if (fBank != nullptr) {
+      IOFreeData (fBank, fSize);
+      fBank = nullptr;
+      fSize = 0;
+    }
+    IONVRAMController::free ();
+  }
+
+  void sync () override {}
+
+  IOReturn select (uint32_t bank) override {
+    return bank == 0 ? kIOReturnSuccess : kIOReturnBadArgument;
+  }
+
+  IOReturn eraseBank () override {
+    if (fBank == nullptr) return kIOReturnNotReady;
+    bzero (fBank, fSize);
+    return kIOReturnSuccess;
+  }
+
+  IOReturn read (IOByteCount offset, UInt8 *buffer, IOByteCount length) override {
+    if (fBank == nullptr) return kIOReturnNotReady;
+    if (buffer == nullptr || offset > fSize || length > (fSize - offset)) {
+      return kIOReturnBadArgument;
+    }
+    memcpy (buffer, fBank + offset, length);
+    return kIOReturnSuccess;
+  }
+
+  IOReturn write (IOByteCount offset, UInt8 *buffer, IOByteCount length) override {
+    if (fBank == nullptr) return kIOReturnNotReady;
+    if (buffer == nullptr || offset > fSize || length > (fSize - offset)) {
+      return kIOReturnBadArgument;
+    }
+    memcpy (fBank + offset, buffer, length);
+    return kIOReturnSuccess;
+  }
+};
+
+OSDefineMetaClassAndStructors (ArmDTRamNvramController, IONVRAMController)
 
 bool ArmDTPlatformIO::handlePlatformError (vm_offset_t far)
 {
@@ -222,7 +290,10 @@ const char *ArmDTPlatform::deleteList (void)
 
 const char *ArmDTPlatform::excludeList (void)
 {
-  return "()";
+  // Keep IODeviceTree:/options as the real IODTNVRAM created by publishNVRAM();
+  // returning "()" lets processTopLevel() overwrite it with a generic
+  // IOPlatformDevice whose setProperties() returns kIOReturnUnsupported.
+  return "(\"options\")";
 }
 
 bool ArmDTPlatform::hasNVRAMProxy (IOService *provider)
@@ -392,6 +463,30 @@ bool ArmDTPlatform::configure (IOService *provider)
         platformIO->registerService ();
       }
       platformIO->release ();
+    }
+  }
+  // Attach a RAM-backed IONVRAMController seeded from /chosen/nvram-proxy-data
+  // so IODTNVRAM::sync() succeeds instead of returning kIOReturnNotReady.
+  {
+    IORegistryEntry *chosen = provider->childFromPath ("chosen", gIODTPlane);
+    if (chosen != nullptr) {
+      OSData *proxy = OSDynamicCast (OSData, chosen->getProperty ("nvram-proxy-data"));
+      if ((proxy != nullptr) && (proxy->getLength () > 0)) {
+        ArmDTRamNvramController *nvramCtrl = new ArmDTRamNvramController;
+        if ((nvramCtrl != nullptr) &&
+            nvramCtrl->initWithSeed (static_cast<const uint8_t *> (proxy->getBytesNoCopy ()),
+                                     proxy->getLength ())) {
+          if (nvramCtrl->attach (this) && nvramCtrl->start (this)) {
+            nvramCtrl->registerService ();
+            IOLog ("ArmDTPlatform: RAM IONVRAMController registered (%u bytes)\n",
+                   (unsigned)proxy->getLength ());
+          } else {
+            nvramCtrl->detach (this);
+          }
+        }
+        OSSafeReleaseNULL (nvramCtrl);
+      }
+      chosen->release ();
     }
   }
   registerService ();

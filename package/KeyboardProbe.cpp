@@ -7,6 +7,8 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOService.h>
+#include <IOKit/pwr_mgt/IOPM.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <libkern/c++/OSUnserialize.h>
 #include <kern/thread.h>
@@ -39,6 +41,7 @@ extern "C" void sheng_keyboard_cover_output_sink(void (*)(void *, uint8_t), void
 extern "C" void sheng_keyboard_cover_backlight_sink(void (*)(void *, uint8_t), void *);
 extern "C" void sheng_keyboard_cover_backlight_level(IOService *, uint8_t);
 extern "C" void sheng_keyboard_cover_mic_mute_sink(void (*)(void *, uint8_t), void *);
+extern "C" void uke_backlight_lid(bool closed) __attribute__((weak_import));
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" int armcpu_spi_share(uint32_t, void (*)(void *), void *) __attribute__((weak_import));
 // A pinned Uke image used when the chip identifies itself as boot ROM.
@@ -112,6 +115,7 @@ struct Keyboard {
     uint8_t backlight;
     uint8_t appliedTouchpad, appliedCaps, appliedMic, appliedBacklight;
     uint8_t reportedSleep, reportedBacklight;
+    uint8_t backlightHotkeyHeld;
     uint16_t fnHeld;
     // Interrupt state: written by the handlers, read by the thread.
     volatile int busResult;
@@ -130,7 +134,7 @@ struct Keyboard {
 
     KeyboardService service;
     IOService *hid, *coverSensor;
-    bool classRegistered, coverSensorReported;
+    bool classRegistered, coverSensorReported, clamshellAnnounced;
     uint8_t frame[WN8030_FRAME_BYTES];
     uint8_t command[1 + WN8030_DATA_COMMAND_BYTES];
 };
@@ -548,6 +552,7 @@ void micMuteRequest(void *, uint8_t muted) {
     thread_wakeup((event_t)&gWake);
 }
 
+#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
 bool registerCoverSensorPersonality() {
     // The generic personalities skip a vendor-only interface. Match the
     // built-in Hall sensor explicitly so IOHIDEventDriver publishes the
@@ -570,6 +575,7 @@ bool registerCoverSensorPersonality() {
     OSSafeReleaseNULL(object);
     return added;
 }
+#endif
 
 IOService *createHid(bool sensor = false) {
     if (!registerClass()) return nullptr;
@@ -633,9 +639,22 @@ void publishCover() {
 void publishLid(bool closed) {
     Keyboard *kb = gKb;
     const bool changed = __atomic_exchange_n(&gCoverClosed, closed, __ATOMIC_ACQ_REL) != closed;
-    if (!kb->coverSensor || (!changed && kb->coverSensorReported)) return;
-    kb->coverSensorReported = uke_cover_sensor_publish(kb->coverSensor, closed);
-    IOLog("UKE KBD: Smart Cover closed=%u report=%u\n", closed, kb->coverSensorReported);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (changed && uke_backlight_lid) uke_backlight_lid(closed);
+    if (changed || !kb->clamshellAnnounced) {
+        if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+            const UInt32 msg = closed ? kIOPMClamshellClosed : kIOPMClamshellOpened;
+            const IOReturn rc = root->receivePowerNotification(msg);
+            kb->clamshellAnnounced = true;
+            IOLog("UKE KBD: clamshell closed=%u pmrd_rc=0x%x\n", closed, (unsigned)rc);
+        }
+    }
+#else
+    if (kb->coverSensor && (changed || !kb->coverSensorReported)) {
+        kb->coverSensorReported = uke_cover_sensor_publish(kb->coverSensor, closed);
+        IOLog("UKE KBD: Smart Cover closed=%u report=%u\n", closed, kb->coverSensorReported);
+    }
+#endif
 }
 
 void attachCover() {
@@ -732,7 +751,54 @@ void handleReport(const Wn8030Frame &f, bool acceptInput) {
                 if (kb->micKeyDown && !micKey) kb->service.statePending = true;
                 kb->micKeyDown = micKey;
                 wn8030_keyboard_report(&kb->fnHeld, f.report, keyboard);
+                // Keyboard backlight hotkeys: Fn+Space cycles 0/25/50/75/100%,
+                // Fn+Up / Fn+Down adjusts by +/-20%. Swallow the key so it does not type.
+                const bool fnDown = (f.report[1] & 0x10u) != 0;
+                uint8_t hkMask = 0;
+                if (fnDown) {
+                    for (unsigned i = 3; i < WN8030_KEYBOARD_REPORT; ++i) {
+                        if (keyboard[i] == 0x2cu) {hkMask |= 1u; keyboard[i] = 0;}       // Space
+                        else if (keyboard[i] == 0x52u) {hkMask |= 2u; keyboard[i] = 0;}  // Up
+                        else if (keyboard[i] == 0x51u) {hkMask |= 4u; keyboard[i] = 0;}  // Down
+                    }
+                }
+                const uint8_t rising = hkMask & (uint8_t)~kb->backlightHotkeyHeld;
+                kb->backlightHotkeyHeld = hkMask;
+                if (rising) {
+                    uint8_t nextLevel = kb->backlight;
+                    if (rising & 1u) {
+                        if (nextLevel < 25) nextLevel = 25;
+                        else if (nextLevel < 50) nextLevel = 50;
+                        else if (nextLevel < 75) nextLevel = 75;
+                        else if (nextLevel < 100) nextLevel = 100;
+                        else nextLevel = 0;
+                    } else if (rising & 2u) {
+                        nextLevel = (nextLevel + 20 > WN8030_BACKLIGHT_MAX) ? WN8030_BACKLIGHT_MAX : (uint8_t)(nextLevel + 20);
+                    } else if (rising & 4u) {
+                        nextLevel = (nextLevel >= 20) ? (uint8_t)(nextLevel - 20) : 0;
+                    }
+                    kb->backlight = nextLevel;
+                    __atomic_store_n(&kb->backlightWanted, nextLevel, __ATOMIC_RELEASE);
+                    kb->service.statePending = kb->attached;
+                    if (kb->hid) sheng_keyboard_cover_backlight_level(kb->hid, nextLevel);
+                    IOLog("UKE KBD: hotkey backlight=%u\n", nextLevel);
+                }
                 report = keyboard;
+            }
+            if (f.kind == Wn8030Consumer && f.length >= 3) {
+                const uint16_t usage = (uint16_t)(f.report[1] | ((uint16_t)f.report[2] << 8));
+                if (usage == 0x0079u || usage == 0x007au) {
+                    uint8_t nextLevel = kb->backlight;
+                    if (usage == 0x0079u)
+                        nextLevel = (nextLevel + 20 > WN8030_BACKLIGHT_MAX) ? WN8030_BACKLIGHT_MAX : (uint8_t)(nextLevel + 20);
+                    else
+                        nextLevel = (nextLevel >= 20) ? (uint8_t)(nextLevel - 20) : 0;
+                    kb->backlight = nextLevel;
+                    __atomic_store_n(&kb->backlightWanted, nextLevel, __ATOMIC_RELEASE);
+                    kb->service.statePending = kb->attached;
+                    if (kb->hid) sheng_keyboard_cover_backlight_level(kb->hid, nextLevel);
+                    IOLog("UKE KBD: consumer backlight=%u (usage=0x%04x)\n", nextLevel, usage);
+                }
             }
             if (f.kind == Wn8030Touchpad) {
                 for (uint32_t i = 0; i < WN8030_TOUCHPAD_FINGERS; ++i) {
@@ -934,7 +1000,10 @@ void serve() {
     for (;;) {
         notePowerChange();
         if (kb->asleep) {
-            assert_wait((event_t)&gWake, THREAD_UNINT);
+            // Keep polling the Hall GPIOs during DarkWake so a quick lid-open
+            // is reported immediately without touching the I2C bus.
+            readHall(false);
+            assert_wait_deadline((event_t)&gWake, THREAD_UNINT, deadlineMs(100));
             if (kb->powerSeen != __atomic_load_n(&gPowerEvents, __ATOMIC_ACQUIRE))
                 clear_wait(current_thread(), THREAD_AWAKENED);
             else thread_block(THREAD_CONTINUE_NULL);
@@ -978,9 +1047,11 @@ void keyboardThread(void *, wait_result_t) {
     Keyboard *kb = gKb;
     stage(1);
     if (!setupPins()) return;
+#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
     const bool sensorPersonality = registerCoverSensorPersonality();
     if (sensorPersonality) kb->coverSensor = createHid(true);
     IOLog("UKE KBD: Smart Cover personality=%u sensor=%u\n", sensorPersonality, kb->coverSensor != nullptr);
+#endif
     readHall();
     stage(2);
     if (!setupRails()) return;
@@ -1034,7 +1105,7 @@ extern "C" void uke_keyboard_probe(void) {
     kb->service = {};
     kb->busLock = IOSimpleLockAlloc();
     if (!kb->busLock) {IOFreeType(kb, Keyboard); fail(8, -12); return;}
-    unsigned backlight = 0;
+    unsigned backlight = 40;
     PE_parse_boot_argn("keyboard-backlight", &backlight, sizeof backlight);
     kb->backlight = static_cast<uint8_t>(backlight > WN8030_BACKLIGHT_MAX ? WN8030_BACKLIGHT_MAX : backlight);
     kb->backlightWanted = kb->backlight;

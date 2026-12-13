@@ -1970,7 +1970,8 @@
   "getColorRemapMode": 313,
   "swapSetColorMatrix": 343,
   "finfoSupportIOSharedQueue": 461,
-  "setBrightnessGated": 397
+  "setBrightnessGated": 397,
+  "swapSubmit": 284
  },
  "leaves": [],
  "prototypes": {
@@ -2000,7 +2001,8 @@
   "getColorRemapMode": "IOReturn getColorRemapMode(uint32_t *)",
   "swapSetColorMatrix": "IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t)",
   "finfoSupportIOSharedQueue": "bool finfoSupportIOSharedQueue()",
-  "setBrightnessGated": "IOReturn setBrightnessGated(int32_t)"
+  "setBrightnessGated": "IOReturn setBrightnessGated(int32_t)",
+  "swapSubmit": "IOReturn swapSubmit(void *,void *,uint32_t *)"
  },
  "bindings": {
   "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass": "0xfffffe000ac244b4",
@@ -2022,7 +2024,8 @@
   "_native_legacy_ioav_timing": "0xfffffe000a7e8d68",
   "_native_legacy_ioav_timing_colors": "0xfffffe000a7ea2ac",
   "_native_legacy_ioav_color": "0xfffffe000a7e80c0",
-  "_native_legacy_hotplug_notify": "0xfffffe000ac2e954"
+  "_native_legacy_hotplug_notify": "0xfffffe000ac2e954",
+  "__ZN25IOMobileFramebufferLegacy16opaque284_157775EPvS0_Pj": "0xfffffe000ac29dc4"
  },
  "checks": [
   [
@@ -2127,10 +2130,6 @@
   ],
   "opaque283": [
    "opaque283_113506",
-   "Ev"
-  ],
-  "opaque284": [
-   "opaque284_200011",
    "Ev"
   ],
   "opaque285": [
@@ -2924,6 +2923,10 @@
   "setBrightnessGated": [
    "set_brightness_gated",
    "Ei"
+  ],
+  "swapSubmit": [
+   "opaque284_157775",
+   "EPvS0_Pj"
   ]
  },
  "caller_diversity": {},

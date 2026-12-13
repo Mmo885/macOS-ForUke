@@ -114,6 +114,7 @@ extern "C" __attribute__((weak)) volatile int native_gpu_addon2_status=0;
 extern "C" int boot_log_export_put(uint32_t, uint32_t, uint32_t,
                                    const void *, uint32_t)
 {return -1;}
+extern "C" void sheng_sched_note_gpu_client_thread(void) {}
 struct NativeAdrenoMetalDiagView {
     uint32_t opens, busy, bad, closes, reports, property_reads, foreign_opens, foreign_type, name_reads, calls, last_selector, last_status, ext_entries, ext_selector, ext_status, ext_in, ext_out, tunnel_calls, probes, sel_bits[8], mb_maps, mb_calls, marks_total, marks[16], chk_macf, chk_res, chk_type, type_pass_lo, type_pass_hi, attach_status, inflight, inflight_since_calls, forced_unmaps;
     char opener[3][17];
@@ -127,6 +128,7 @@ extern "C" volatile uint32_t native_adreno_wc_enabled __attribute__((weak));
 extern "C" volatile uint32_t native_adreno_owned_coherent __attribute__((weak));
 extern "C" volatile uint32_t native_adreno_io_coherent __attribute__((weak));
 extern "C" volatile uint32_t native_adreno_walk_coherent[3] __attribute__((weak));
+extern "C" volatile uint64_t native_legacy_last_display_wait __attribute__((weak));
 extern "C" NativeAdrenoMetalDiagView native_adreno_metal_diag;
 struct NativeAdrenoOpenRecordView {char name[20]; uint32_t type, macf, res, attach, foreign;};
 extern "C" NativeAdrenoOpenRecordView native_adreno_open_log[8];
@@ -1227,7 +1229,7 @@ unsigned bootArg(const char *name, unsigned fallback) {
 volatile uint32_t gMetalStage = 0, gMetalRegistered = 0;
 volatile int gMetalKext = -99, gMetalStatus = 0;
 // Stages: 1 kext load attempted, 2 parent metaclass found, 3 own class registered, 4 object created and initialised, 5 published.
-void publishMetal() {
+void publishMetal(unsigned mode) {
     gMetalStage = 1;
     if (!native_adreno_accelerator_static_init || !native_adreno_accelerator_allocate || !native_adreno_accelerator_instance_size) {
         gMetalStatus = kIOReturnUnsupported;
@@ -1258,7 +1260,7 @@ void publishMetal() {
     if (!accelerator->init()) {accelerator->release(); gMetalStatus = kIOReturnError; return;}
     // The two keys the original _MTLRegisterDevices helper reads. The plugin name is ours: the bundle exists only through the
     // addon mount, and no Apple device identity (gpu,t8011 and the like) is claimed.
-    accelerator->setProperty("MetalPluginName", "NativeAdrenoMetal");
+    accelerator->setProperty("MetalPluginName", mode == 2 ? "NativeAdrenoMetalV2" : "NativeAdrenoMetal");
     accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
     accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
     // The accelerator is the only service that accepts the plugin (0x4147) and hand-off (0x4148) open types. Mark it so the kernel's open path
@@ -1591,7 +1593,8 @@ void gpuStart() {
         if (selftest) userClientTest();
         setRow(5, "P start");
         publishAndWrapperTest(selftest);
-        if (bootArg("gpu-metal", bootArg("sheng-gpu-metal", 0)) == 1) publishMetal();
+        const unsigned metalMode = bootArg("gpu-metal", bootArg("sheng-gpu-metal", 0));
+        if (metalMode == 1 || metalMode == 2) publishMetal(metalMode);
         if (bootArg("sheng-gpu-dcvs", bootArg("gpu-dcvs", 0))) startGpuDcvs();
     }
 }
@@ -1605,6 +1608,7 @@ volatile uint64_t native_gpu_dcvs_log[256][2];
 volatile uint32_t native_gpu_dcvs_log_count;
 volatile uint32_t native_gpu_dcvs_reasons[9], native_gpu_dcvs_windows[8];
 extern volatile uint32_t native_hid_input_events[8];
+extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));
 unsigned ShengGmuPerfVote(unsigned perf, unsigned *bandwidth);
 }
 uint64_t gpuBusyTicks() {
@@ -1656,7 +1660,13 @@ void gpuDcvsThread(void *, wait_result_t) {
     uint64_t boostAbs = 0, touchEnd = 0, wakeEnd = 0, wakeAbs = 0;
     nanoseconds_to_absolutetime((uint64_t)bootArg("sheng-gpu-dcvs-boost-ms", bootArg("gpu-dcvs-boost-ms", 1000)) * 1000000, &boostAbs);
     nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
-    uint32_t touches = native_hid_input_events[6];
+    auto hidActivity = []() -> uint32_t {
+        uint32_t c = native_hid_input_events[6];
+        if (&native_keyboard_hid_stats)
+            c += static_cast<uint32_t>(__atomic_load_n(&native_keyboard_hid_stats[1], __ATOMIC_RELAXED));
+        return c;
+    };
+    uint32_t touches = hidActivity();
     bool idle = false;
     for (;;) {
         IOSleep(16);
@@ -1688,14 +1698,24 @@ void gpuDcvsThread(void *, wait_result_t) {
         uint64_t peak = 0;
         for (unsigned i = 0; i < keep; ++i) if (kept[i] > peak) peak = kept[i];
         runNs = busyNs * 100 >= ns * 95 ? runNs + ns : 0;
+        const uint64_t dispWait = &native_legacy_last_display_wait
+            ? __atomic_load_n(&native_legacy_last_display_wait, __ATOMIC_RELAXED) : 0ull;
+        uint64_t dispAgeNs = UINT64_MAX;
+        if (dispWait && t >= dispWait) absolutetime_to_nanoseconds(t - dispWait, &dispAgeNs);
+        const bool lightActive = sumBusy * 100 >= sumNs * 3;
+        const bool displayBound = lightActive && dispAgeNs <= 250000000ull;
+        const unsigned activeFloor = floor > 6u ? floor : (6u <= kGpuTop ? 6u : kGpuTop);
         unsigned want = cur, reason = 0;
         bool rested = false;
-        if (sumBusy * 100 > sumNs * 85 || runNs >= 50000000ull) {
+        if (sumBusy * 100 > sumNs * 85 || runNs >= 50000000ull || displayBound) {
             want = kGpuTop; reason = 1;
         } else if (gpuLevelFor(need * 11 / 10) > cur) {
             want = gpuLevelFor(need * 11 / 10); reason = 2;
-        } else if (spanActive) {
-            if (cur > floor && peak * 10 <= (uint64_t)kGpuMHz[cur - 1] * 8) {
+        } else if (lightActive || spanActive) {
+            const unsigned minActive = lightActive ? activeFloor : floor;
+            if (cur < minActive) {
+                want = minActive; reason = 2;
+            } else if (cur > minActive && peak * 10 <= (uint64_t)kGpuMHz[cur - 1] * 8) {
                 if (++down >= 4 + hold) {want = cur - 1; reason = 3;}
             } else {
                 down = 0;
@@ -1703,16 +1723,17 @@ void gpuDcvsThread(void *, wait_result_t) {
         } else {
             uint64_t quiet = 0;
             absolutetime_to_nanoseconds(t - idleSince, &quiet);
-            if (quiet >= 80000000ull) {want = floor; reason = 4; rested = true;}
+            if (quiet >= 400000000ull) {want = floor; reason = 4; rested = true;}
         }
-        if (active) idleSince = t;
+        if (active || lightActive) idleSince = t;
         if (rested && !idle) native_gpu_dcvs_windows[6] = native_gpu_dcvs_windows[6] + 1;
         if (rested) idle = true;
         if (active && idle) {
             idle = false; wakeEnd = t + wakeAbs; native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
         }
-        if (boostAbs && native_hid_input_events[6] != touches) {
-            touches = native_hid_input_events[6];
+        const uint32_t nowTouches = hidActivity();
+        if (boostAbs && nowTouches != touches) {
+            touches = nowTouches;
             if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
             touchEnd = t + boostAbs;
         }
@@ -1800,49 +1821,52 @@ void heartbeat() {
     // Row 4 from now on: seconds since the run ended, GX state, and (only with GX on) the GPU status words, so a photo
     // tells a live kernel from a hung one and shows whether the GPU stays idle.
     char row[64];
+    const bool diagLog = bootArg("uke-diag-log", 0) != 0;
     for (unsigned t = 0;; t += 2) {
         // The CPU levels and the perf vote: both are one-shot at bring-up, and the boot-time record of the former can leave
         // the msgbuf tail before the first userdata record is written.
         if (!(t % 30)) {
             sheng_cpufreq_probe();
             if (sheng_cpufreq_poll) sheng_cpufreq_poll();
-            if (&native_cpufreq_row && native_cpufreq_row[0])
-                IOLog("UKE CPUFREQ: %s\n", native_cpufreq_row);
-            if (&native_ufs_dpu_state || &native_legacy_direct)
-                IOLog("UKE DPU: smmu=%x flips=%u maps=%u fail=%u slow=%u maxus=%u\n",
-                      &native_ufs_dpu_state ? native_ufs_dpu_state : 0u,
-                      &native_legacy_direct ? native_legacy_direct[0] : 0u,
-                      &native_legacy_direct ? native_legacy_direct[1] : 0u,
-                      &native_legacy_direct ? native_legacy_direct[2] : 0u,
-                      &native_legacy_direct ? native_legacy_direct[3] : 0u,
-                      &native_legacy_direct ? native_legacy_direct[4] : 0u);
-            if (native_gpu_dcvs[0])
-                IOLog("UKE GPU DCVS: lvl=%u(%uMHz) chg=%u fail=%u busy=%u%% touch=%u wake=%u\n",
-                      native_gpu_dcvs[1], gDcvsOpps.mhz[gDcvsOpps.clamp(native_gpu_dcvs[1])],
-                      native_gpu_dcvs[2], native_gpu_dcvs[3], native_gpu_dcvs[4],
-                      native_gpu_dcvs[13], native_gpu_dcvs[14]);
-            IOLog("UKE HW: usb(st=%d id=%x smmu=%x rst=%x s=%u dev=%x host=%x) btn(st=%d irq=%d rep=%d m=%x ap=%d/%d err=%d) bl(st=%d req=%d eff=%d l=%d/%d err=%d) bt(st=%llu err=%lld baud=%llu soc=%llx own=%llu) aud(st=%d fs=%d a=%d id=%x ack/pins=%x)\n",
-                  (int32_t)native_usb_stats[0], native_usb_stats[1], native_usb_stats[7], native_usb_stats[14],
-                  native_usb_stats[19], native_usb_stats[21], native_usb_stats[46],
-                  native_buttons_stats[0], native_buttons_stats[1], native_buttons_stats[2], native_buttons_stats[3],
-                  native_buttons_stats[4], native_buttons_stats[5], native_buttons_stats[8],
-                  native_backlight_stats[0], native_backlight_stats[1], native_backlight_stats[2],
-                  native_backlight_stats[3], native_backlight_stats[4], native_backlight_stats[9],
-                  (unsigned long long)native_bluetooth_stats[0], (long long)native_bluetooth_stats[1],
-                  (unsigned long long)native_bluetooth_stats[2], (unsigned long long)native_bluetooth_stats[3],
-                  (unsigned long long)native_bluetooth_stats[21],
-                  &native_audio_probe_stats ? native_audio_probe_stats[0] : -99,
-                  &native_audio_probe_stats ? native_audio_probe_stats[1] : -1,
-                  &native_audio_probe_stats ? native_audio_probe_stats[3] : 0,
-                  &native_audio_probe_stats ? (uint32_t)native_audio_probe_stats[7] : 0u,
-                  &native_audio_probe_stats ? (uint32_t)native_audio_probe_stats[2] : 0u);
+            if (diagLog) {
+                if (&native_cpufreq_row && native_cpufreq_row[0])
+                    IOLog("UKE CPUFREQ: %s\n", native_cpufreq_row);
+                if (&native_ufs_dpu_state || &native_legacy_direct)
+                    IOLog("UKE DPU: smmu=%x flips=%u maps=%u fail=%u slow=%u maxus=%u\n",
+                          &native_ufs_dpu_state ? native_ufs_dpu_state : 0u,
+                          &native_legacy_direct ? native_legacy_direct[0] : 0u,
+                          &native_legacy_direct ? native_legacy_direct[1] : 0u,
+                          &native_legacy_direct ? native_legacy_direct[2] : 0u,
+                          &native_legacy_direct ? native_legacy_direct[3] : 0u,
+                          &native_legacy_direct ? native_legacy_direct[4] : 0u);
+                if (native_gpu_dcvs[0])
+                    IOLog("UKE GPU DCVS: lvl=%u(%uMHz) chg=%u fail=%u busy=%u%% touch=%u wake=%u\n",
+                          native_gpu_dcvs[1], gDcvsOpps.mhz[gDcvsOpps.clamp(native_gpu_dcvs[1])],
+                          native_gpu_dcvs[2], native_gpu_dcvs[3], native_gpu_dcvs[4],
+                          native_gpu_dcvs[13], native_gpu_dcvs[14]);
+                IOLog("UKE HW: usb(st=%d id=%x smmu=%x rst=%x s=%u dev=%x host=%x) btn(st=%d irq=%d rep=%d m=%x ap=%d/%d err=%d) bl(st=%d req=%d eff=%d l=%d/%d err=%d) bt(st=%llu err=%lld baud=%llu soc=%llx own=%llu) aud(st=%d fs=%d a=%d id=%x ack/pins=%x)\n",
+                      (int32_t)native_usb_stats[0], native_usb_stats[1], native_usb_stats[7], native_usb_stats[14],
+                      native_usb_stats[19], native_usb_stats[21], native_usb_stats[46],
+                      native_buttons_stats[0], native_buttons_stats[1], native_buttons_stats[2], native_buttons_stats[3],
+                      native_buttons_stats[4], native_buttons_stats[5], native_buttons_stats[8],
+                      native_backlight_stats[0], native_backlight_stats[1], native_backlight_stats[2],
+                      native_backlight_stats[3], native_backlight_stats[4], native_backlight_stats[9],
+                      (unsigned long long)native_bluetooth_stats[0], (long long)native_bluetooth_stats[1],
+                      (unsigned long long)native_bluetooth_stats[2], (unsigned long long)native_bluetooth_stats[3],
+                      (unsigned long long)native_bluetooth_stats[21],
+                      &native_audio_probe_stats ? native_audio_probe_stats[0] : -99,
+                      &native_audio_probe_stats ? native_audio_probe_stats[1] : -1,
+                      &native_audio_probe_stats ? native_audio_probe_stats[3] : 0,
+                      &native_audio_probe_stats ? (uint32_t)native_audio_probe_stats[7] : 0u,
+                      &native_audio_probe_stats ? (uint32_t)native_audio_probe_stats[2] : 0u);
+            }
         }
-        if (!(t % 30)) logGpuClock();
+        if (diagLog && !(t % 30)) logGpuClock();
         if (t && !(t % 10) && !native_gpu_dcvs[0]) {
             const uint32_t again = native_gpu_revote_now();
-            if (!(t % 60)) IOLog("UKE GPU: revote %x\n", again);
+            if (diagLog && !(t % 60)) IOLog("UKE GPU: revote %x\n", again);
         }
-        if (!(t % 10))
+        if (diagLog && !(t % 10))
             IOLog("UKE MEM: free=%u wire=%u active=%u inactive=%u\n",
                   &vm_page_free_count ? vm_page_free_count : 0,
                   &vm_page_wire_count ? vm_page_wire_count : 0,

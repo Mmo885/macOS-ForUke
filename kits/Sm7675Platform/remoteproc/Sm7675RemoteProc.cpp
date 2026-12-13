@@ -17,7 +17,7 @@ namespace {
 constexpr uint64_t kIpcc = 0x406000, kAoss = 0xc300000, kRsc = 0x17a20000;
 constexpr unsigned kIpccIrq = 32 + 229, kRscIrq = 32 + 5, kRscOffset = 0xd00;
 constexpr unsigned kTcs = 1, kTcsBit = 1u << kTcs;
-constexpr unsigned kVoteSlots = 3;
+constexpr unsigned kVoteOwners = 3, kVoteSlots = 4;
 constexpr uint32_t kClients[] = {24, QCOM_IPCC_CLIENT_LPASS};
 
 using Doorbell = void (*)(uint32_t);
@@ -29,7 +29,7 @@ volatile unsigned gRscComplete;
 unsigned gQmpEvent;
 QcomQmp gQmp;
 QcomRscLayout gRscLayout;
-Sm7675RpmhVote gVotes[2][kVoteSlots];
+Sm7675RpmhVote gVotes[kVoteOwners][kVoteSlots];
 
 LCK_GRP_DECLARE(gLockGroup, "sm7675-remoteproc");
 LCK_MTX_DECLARE(gSmemLock, &gLockGroup);
@@ -123,15 +123,27 @@ uint32_t valueFor(const Sm7675RpmhVote *votes, uint32_t address)
     return 0;
 }
 
-int applyVotes(const Sm7675RpmhVote *old, const Sm7675RpmhVote *next, const Sm7675RpmhVote *other)
+uint32_t sharedValue(unsigned owner, uint32_t address)
 {
+    uint32_t best = 0;
+    for (unsigned o = 0; o < kVoteOwners; ++o) {
+        if (o == owner) continue;
+        const uint32_t v = valueFor(gVotes[o], address);
+        if (v > best) best = v;
+    }
+    return best;
+}
+
+int applyVotes(unsigned owner, const Sm7675RpmhVote *next)
+{
+    const Sm7675RpmhVote *const old = gVotes[owner];
     uint32_t addresses[2 * kVoteSlots], values[2 * kVoteSlots];
     unsigned changed = 0;
     const Sm7675RpmhVote *const sets[] = {old, next};
     for (const auto *set : sets) {
         for (unsigned i = 0; i < kVoteSlots && set[i].address; ++i) {
             const uint32_t address = set[i].address;
-            const uint32_t shared = valueFor(other, address);
+            const uint32_t shared = sharedValue(owner, address);
             const uint32_t before = valueFor(old, address);
             const uint32_t after = valueFor(next, address);
             const uint32_t previous = before > shared ? before : shared;
@@ -235,7 +247,7 @@ int sm7675_remote_qmp(const char *message)
 
 int sm7675_remote_vote(Sm7675Remote owner, const Sm7675RpmhVote *votes, unsigned count)
 {
-    if (static_cast<unsigned>(owner) >= 2 || count > kVoteSlots || (count && !votes)) return EINVAL;
+    if (static_cast<unsigned>(owner) >= kVoteOwners || count > kVoteSlots || (count && !votes)) return EINVAL;
     Sm7675RpmhVote next[kVoteSlots] = {};
     for (unsigned i = 0; i < count; ++i) {
         if (!votes[i].address || !votes[i].value || valueFor(next, votes[i].address)) return EINVAL;
@@ -253,7 +265,7 @@ int sm7675_remote_vote(Sm7675Remote owner, const Sm7675RpmhVote *votes, unsigned
         }
     }
     const unsigned i = static_cast<unsigned>(owner);
-    if (!rc) rc = applyVotes(gVotes[i], next, gVotes[1 - i]);
+    if (!rc) rc = applyVotes(i, next);
     if (!rc) memcpy(gVotes[i], next, sizeof next);
     lck_mtx_unlock(&gRscLock);
     return rc;

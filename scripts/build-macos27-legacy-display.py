@@ -859,6 +859,118 @@ if (KITS / 'ButtonProbe.cpp').is_file():
     extra_objects.append(BTN_OUT / 'ButtonProbe.o')
     print('Buttons(SPMI/PDC): compiled ButtonProbe')
 
+# Platform sleep & lid wake coordinator (UkeSleep.cpp -> ArmCpuSleep.h + ButtonProbe + KeyboardProbe + Backlight).
+if (KITS / 'UkeSleep.cpp').is_file():
+    SLEEP_OUT = OUT / 'sleep'
+    SLEEP_OUT.mkdir(exist_ok=True)
+    armcpu_inc = ROOT / 'drivers/ArmCpu'
+    if not (armcpu_inc / 'ArmCpuSleep.h').is_file():
+        armcpu_inc = KITS.resolve().parent / 'drivers/ArmCpu'
+    compile_cpp(KITS / 'UkeSleep.cpp', SLEEP_OUT / 'UkeSleep.o', ('-Oz', '-I', str(KITS), '-I', str(armcpu_inc)))
+    extra_objects.append(SLEEP_OUT / 'UkeSleep.o')
+    print('Sleep(UkeSleep): compiled UkeSleep')
+
+# SM7675 TSENS v2 thermal sensor probe + AppleSMCSensorDispatcher (mTPL) thermal pressure level.
+if (KITS / 'ThermalProbe.cpp').is_file():
+    THM_OUT = OUT / 'thermal'
+    THM_OUT.mkdir(exist_ok=True)
+    compile_cpp(KITS / 'ThermalProbe.cpp', THM_OUT / 'ThermalProbe.o', ('-Oz', '-I', str(KITS)))
+    extra_objects.append(THM_OUT / 'ThermalProbe.o')
+    if (KITS / 'ThermalLevel.cpp').is_file():
+        compile_cpp(KITS / 'ThermalLevel.cpp', THM_OUT / 'ThermalLevel.o', ('-Oz', '-I', str(KITS)))
+        thm_late = THM_OUT / 'ThermalLevel.late.o'
+        run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+             '--globalize-symbol=__GLOBAL__sub_I_ThermalLevel.cpp',
+             THM_OUT / 'ThermalLevel.o', thm_late])
+        extra_objects.append(thm_late)
+    print('Thermal(SM7675/TSENS): compiled ThermalProbe + late ThermalLevel')
+
+# Opt-in MinimalAppleACM skeleton (strictly disabled unless uke-minimal-acm=1|2 or acm=1|2).
+acm_dir = KITS / 'minimal-appleacm'
+if (acm_dir / 'MinimalAppleACM.cpp').is_file() and (acm_dir / 'MinimalAppleACMProbe.cpp').is_file():
+    ACM_OUT = OUT / 'minimal-appleacm'
+    ACM_OUT.mkdir(exist_ok=True)
+    acm_inc = ('-Oz', '-I', str(KITS), '-I', str(acm_dir))
+    compile_cpp(acm_dir / 'MinimalAppleACMProbe.cpp', ACM_OUT / 'MinimalAppleACMProbe.o', acm_inc)
+    compile_c(acm_dir / 'MinimalAppleACMRegistry.c', ACM_OUT / 'MinimalAppleACMRegistry.o', ('-Oz', '-I', str(acm_dir)))
+    compile_cpp(acm_dir / 'MinimalAppleACM.cpp', ACM_OUT / 'MinimalAppleACM.o', acm_inc)
+    acm_late = ACM_OUT / 'MinimalAppleACM.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_MinimalAppleACM.cpp',
+         ACM_OUT / 'MinimalAppleACM.o', acm_late])
+    extra_objects += [ACM_OUT / 'MinimalAppleACMProbe.o', ACM_OUT / 'MinimalAppleACMRegistry.o', acm_late]
+    print('MinimalAppleACM: compiled MinimalAppleACMProbe + Registry + late MinimalAppleACM')
+
+# Opt-in MinimalAppleSEP companion vault & AKS audit bridge (strictly disabled unless sep=1|2|3).
+sep_dir = KITS / 'minimal-applesep'
+if (sep_dir / 'MinimalAppleSEP.cpp').is_file() and (sep_dir / 'MinimalAppleSEPProbe.cpp').is_file():
+    SEP_OUT = OUT / 'minimal-applesep'
+    SEP_OUT.mkdir(exist_ok=True)
+    sep_inc = ('-Oz', '-I', str(KITS), '-I', str(sep_dir), '-I', str(remoteproc))
+    sep_bridge = sep_dir / 'uke/MinimalAppleSEPUkeBridge.cpp'
+    sep_reg_flags = ('-Oz', '-I', str(sep_dir), '-DMINIMAL_SEP_HAVE_PLATFORM_BRIDGE=1', '-DMINIMAL_SEP_HAVE_QTEE_BRIDGE=1') if sep_bridge.is_file() else ('-Oz', '-I', str(sep_dir))
+    compile_cpp(sep_dir / 'MinimalAppleSEPProbe.cpp', SEP_OUT / 'MinimalAppleSEPProbe.o', sep_inc)
+    compile_c(sep_dir / 'MinimalAppleSEPRegistry.c', SEP_OUT / 'MinimalAppleSEPRegistry.o', sep_reg_flags)
+    compile_cpp(sep_dir / 'MinimalAppleSEP.cpp', SEP_OUT / 'MinimalAppleSEP.o', sep_inc)
+    sep_late = SEP_OUT / 'MinimalAppleSEP.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_MinimalAppleSEP.cpp',
+         SEP_OUT / 'MinimalAppleSEP.o', sep_late])
+    extra_objects += [SEP_OUT / 'MinimalAppleSEPProbe.o', SEP_OUT / 'MinimalAppleSEPRegistry.o', sep_late]
+    if sep_bridge.is_file():
+        compile_cpp(sep_bridge, SEP_OUT / 'MinimalAppleSEPUkeBridge.o', sep_inc)
+        extra_objects.append(SEP_OUT / 'MinimalAppleSEPUkeBridge.o')
+    print('MinimalAppleSEP: compiled MinimalAppleSEPProbe + Registry + late MinimalAppleSEP + UkeBridge')
+
+# SM7675 Iris 3.0 VPU (QcomIris + Sm7675VideoCc + Sm8550AppsSmmu + UkeVideoProbe + VideoToolboxProbe + VtParavirt).
+iris_dir = ROOT / 'drivers/QcomIris'
+if not (iris_dir / 'src/IrisCore.c').is_file():
+    iris_dir = KITS.resolve().parent / 'drivers/QcomIris'
+video_fw = ROOT / '.cache/firmware/uke-video-4.0.4/vpu30_2v.mbn'
+if (KITS / 'UkeVideoProbe.cpp').is_file() and (iris_dir / 'src/IrisCore.c').is_file() and video_fw.is_file():
+    IRIS_OUT = OUT / 'qcom-iris'
+    IRIS_OUT.mkdir(exist_ok=True)
+    iris_linux = iris_dir / 'deps/linux/drivers/media/platform/qcom/iris'
+    require((iris_linux / 'iris_vpu_buffer.c').is_file(),
+            f'missing {iris_linux / "iris_vpu_buffer.c"} — run drivers/QcomIris/tools/fetch-sources.py')
+    iris_flags = (
+        '-Oz', '-I', str(iris_dir / 'include'), '-I', str(iris_dir / 'kernel'),
+        '-I', str(iris_dir / 'shim'), '-I', str(iris_linux),
+        '-I', str(ROOT / 'kits/ArmSmmu4K'), '-I', str(remoteproc), '-I', str(KITS),
+    )
+    iris_c = [
+        *sorted((iris_dir / 'src').glob('*.c')),
+        iris_linux / 'iris_vpu_buffer.c',
+        KITS / 'Sm7675VideoCc.c',
+        KITS / 'Sm8550AppsSmmu.c',
+    ]
+    for src in iris_c:
+        obj = IRIS_OUT / (src.stem + '.o')
+        compile_c(src, obj, (*iris_flags, '-Wno-unused-parameter', '-Wno-sign-compare'))
+        extra_objects.append(obj)
+    for src in (KITS / 'UkeVideoProbe.cpp', KITS / 'VideoToolboxProbe.cpp',
+                iris_dir / 'kernel/IrisMedia.cpp', iris_dir / 'kernel/VtHost.cpp'):
+        obj = IRIS_OUT / (src.stem + '.o')
+        compile_cpp(src, obj, iris_flags)
+        extra_objects.append(obj)
+    compile_cpp(iris_dir / 'kernel/VtParavirt.cpp', IRIS_OUT / 'VtParavirt.o', iris_flags)
+    vtpv_late = IRIS_OUT / 'VtParavirt.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_VtParavirt.cpp',
+         IRIS_OUT / 'VtParavirt.o', vtpv_late])
+    extra_objects.append(vtpv_late)
+    video_asm = IRIS_OUT / 'video-firmware.S'
+    video_asm.write_text(
+        '.section __UNIXNU_RO,__firmware\n.p2align 4\n'
+        '.globl _uke_video_firmware, _uke_video_firmware_size\n_uke_video_firmware:\n'
+        f'.incbin {json.dumps(str(video_fw))}\n'
+        '_uke_video_firmware_size:\n.long . - _uke_video_firmware\n'
+    )
+    video_fw_obj = IRIS_OUT / 'video-firmware.o'
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', video_asm, '-o', video_fw_obj])
+    extra_objects.append(video_fw_obj)
+    print(f'Video(SM7675/QcomIris): compiled {len(iris_c)} C + 5 C++ + firmware ({video_fw.stat().st_size} B, sha256={sha(video_fw)[:16]})')
+
 keystore_source = ROOT / 'kits/uke/KeyStoreProbe.cpp'
 compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o')
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeKeyStoreEvents'], text=True), end='')
@@ -872,6 +984,30 @@ gop = ROOT / 'build/native-gop-presenter'
 gop_late = gop / 'NativeGOPPresenter.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeGOPPresenter.cpp',
      gop / 'NativeGOPPresenter.o', gop_late])
+
+# Move board-driver read-only tables out of __TEXT,__const into __UNIXNU_RO,__const so native
+# __TEXT and __DATA_CONST stay comfortably inside kernelcache hole budgets on 26C5035r.
+for _obj in extra_objects:
+    _b = bytearray(Path(_obj).read_bytes())
+    if len(_b) < 32 or _b[:4] != b'\xcf\xfa\xed\xfe':
+        continue
+    _ncmds = struct.unpack_from('<I', _b, 16)[0]
+    _off, _changed = 32, False
+    for _ in range(_ncmds):
+        _cmd, _cmdsize = struct.unpack_from('<II', _b, _off)
+        if _cmd == 0x19:
+            _nsects = struct.unpack_from('<I', _b, _off + 64)[0]
+            _soff = _off + 72
+            for _ in range(_nsects):
+                _sname = _b[_soff:_soff + 16].split(b'\0')[0]
+                _segname = _b[_soff + 16:_soff + 32].split(b'\0')[0]
+                if _segname == b'__TEXT' and _sname == b'__const':
+                    _b[_soff + 16:_soff + 32] = b'__UNIXNU_RO'.ljust(16, b'\0')
+                    _changed = True
+                _soff += 80
+        _off += _cmdsize
+    if _changed:
+        Path(_obj).write_bytes(_b)
 
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)

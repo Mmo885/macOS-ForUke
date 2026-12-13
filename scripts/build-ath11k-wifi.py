@@ -122,7 +122,7 @@ def main():
             '_nw_wifi_set_platform', '_nw_board', '_nw_control_begin', '_nw_control_decode',
             # The network side (WifiNet.cpp) is part of the same archive and calls
             # these across objects; they must keep their names too.
-            '_nw_wifi_buffer_stats_get', '_nw_wifi_power',
+            '_nw_wifi_buffer_stats_get', '_nw_wifi_power', '_nw_wifi_power_pending',
             # Board thread housekeeping: the receive rings must be replenished while
             # the port has no data path interrupt (see dp_rx.c).
             '_ath11k_dp_rx_poll_replenish'}

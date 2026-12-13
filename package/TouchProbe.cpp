@@ -23,10 +23,12 @@ extern "C" {
 #include "NvtProtocol.h"
 #include "NvtTouchCore.h"
 #include "TouchBoard.h"
+#include "TouchLid.h"
 #include "SmmuBypass.h"
 #include "UkeUsbBoard.h"
 extern const uint8_t native_touch_firmware[] __attribute__((weak_import));
 extern const uint32_t native_touch_firmware_size __attribute__((weak_import));
+extern bool uke_keyboard_lid_closed(void) __attribute__((weak_import));
 }
 
 extern "C" {
@@ -658,6 +660,7 @@ static void touchThread(void *, wait_result_t) {
         uint64_t dozeAfter, lastContact = mach_absolute_time(), lastWake = lastContact;
         nanoseconds_to_absolutetime(3000000000ull, &dozeAfter);
         bool dozeAsked = false;
+        struct touch_lid_gate lidGate = TOUCH_LID_GATE_INIT;
         for (;;) {
             if (irqArmed) {
                 assert_wait((event_t)&gTouchIrqEvents, THREAD_UNINT);
@@ -712,14 +715,21 @@ static void touchThread(void *, wait_result_t) {
                 native_touch_loop_step = 7;
                 native_touch_frames = native_touch_frames + 1;
                 if (n >= 0) {
-                    native_touch_contacts = static_cast<uint32_t>(n);
-                    if (n > 0) {
-                        lastContact = mach_absolute_time();
-                        dozeAsked = false;
-                        native_touch_last_x = out[0].x;
-                        native_touch_last_y = out[0].y;
+                    const bool lidClosed = uke_keyboard_lid_closed && uke_keyboard_lid_closed();
+                    const enum touch_lid_action lidAction = touch_lid_gate_step(&lidGate, lidClosed);
+                    if (lidAction == TouchLidPass) {
+                        native_touch_contacts = static_cast<uint32_t>(n);
+                        if (n > 0) {
+                            lastContact = mach_absolute_time();
+                            dozeAsked = false;
+                            native_touch_last_x = out[0].x;
+                            native_touch_last_y = out[0].y;
+                        }
+                        publish(static_cast<unsigned>(n), out);
+                    } else if (lidAction == TouchLidRelease) {
+                        native_touch_contacts = 0;
+                        publish(0, out);
                     }
-                    publish(static_cast<unsigned>(n), out);
                 }
                 touchCostAdd(8, processAt);
                 native_touch_cost[5] = native_touch_cost[5] + 1;

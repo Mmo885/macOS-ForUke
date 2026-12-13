@@ -433,6 +433,7 @@ int native_ufs_log_sync(void);
 // The source-storage driver owns the controller and exports native_ufs_log_* itself; there is no second
 // transport to attach (and starting one would stop the driver's request list).
 int ufs_log_start(const char **why) { if (why) *why = ""; return 1; }
+int native_ufs_log_panic(void);
 #else
 // The freestanding transport (package/UfsLogKernel.c) defines it. Weak, so a kernel without that archive
 // still links; arm64e turns the reference into an authenticated $auth_ptr, which is why this branch is
@@ -461,6 +462,9 @@ uke_crc32(const uint8_t *data, size_t length)
 }
 
 static uint8_t ukeUfsBuffer[UKE_UFS_RECORD_BYTES] __attribute__((aligned(4096)));
+#if defined(UKE_LOG_DRIVER_MANAGED)
+static uint8_t ukeUfsPanicBuffer[UKE_UFS_RECORD_BYTES] __attribute__((aligned(4096)));
+#endif
 static bool ukeUfsStarted;
 static unsigned ukeUfsStartAttempts;
 static bool ukeUfsOpen;
@@ -644,20 +648,30 @@ static volatile char *gPramPanic;                /* pram + UKE_PRAM_PANIC_OFFSET
 static void
 uke_panic_publish(const char *message)
 {
+	static const char tag[] = "UKEP:";
+	const size_t tagLen = sizeof(tag) - 1;
 	size_t length = 0;
 	unsigned slot;
 
 	if (gPramPanic == NULL) {
 		return;                                   /* never mapped: nothing to write into */
 	}
-	while ((message[length] != '\0') && (length < UKE_PRAM_PANIC_SLOTS * UKE_PRAM_PANIC_CHARS)) {
+	const size_t maxMsg = UKE_PRAM_PANIC_SLOTS * UKE_PRAM_PANIC_CHARS - tagLen;
+	while ((message[length] != '\0') && (length < maxMsg)) {
 		length++;
 	}
 	for (slot = 0; slot < UKE_PRAM_PANIC_SLOTS; slot++) {
 		unsigned index;
 		for (index = 0; index < UKE_PRAM_PANIC_CHARS; index++) {
-			size_t at = slot * UKE_PRAM_PANIC_SLOT + index;
-			char c = (at < length) ? message[at] : ' ';
+			size_t at = slot * UKE_PRAM_PANIC_CHARS + index;
+			char c;
+			if (at < tagLen) {
+				c = tag[at];
+			} else if (at - tagLen < length) {
+				c = message[at - tagLen];
+			} else {
+				c = ' ';
+			}
 			/* The printer stops at the first byte outside [0x20,0x7f), so a newline would end the
 			 * slot: normalise everything into that range. */
 			if ((c < 0x20) || (c >= 0x7f)) {
@@ -684,7 +698,26 @@ uke_panic_publish_arm(void)
 		return;
 	}
 	gPramPanic = (volatile char *)(uintptr_t)(va + UKE_PRAM_PANIC_OFFSET);
-	IOLog("UkeLastLog: panic text slot armed at pram+0x%x\n", UKE_PRAM_PANIC_OFFSET);
+	if (gPramPanic[0] == 'U' && gPramPanic[1] == 'K' && gPramPanic[2] == 'E' &&
+	    gPramPanic[3] == 'P' && gPramPanic[4] == ':') {
+		char prev[UKE_PRAM_PANIC_SLOTS * UKE_PRAM_PANIC_CHARS + 1];
+		size_t out = 0;
+		for (unsigned slot = 0; slot < UKE_PRAM_PANIC_SLOTS; slot++) {
+			for (unsigned index = 0; index < UKE_PRAM_PANIC_CHARS; index++) {
+				char c = gPramPanic[slot * UKE_PRAM_PANIC_SLOT + index];
+				if (c < 0x20 || c >= 0x7f) c = ' ';
+				prev[out++] = c;
+			}
+		}
+		while (out > 0 && prev[out - 1] == ' ') out--;
+		prev[out] = '\0';
+		IOLog("UKE LAST PRAM PANIC: %s\n", prev);
+		for (unsigned i = 0; i < 5; i++) gPramPanic[i] = 0;
+		__asm__ volatile("dsb sy" ::: "memory");
+	}
+	IOLog("UkeLastLog: panic text slot armed at pram+0x%x (prev=%02x%02x%02x%02x)\n",
+	      UKE_PRAM_PANIC_OFFSET, (unsigned)(uint8_t)gPramPanic[0], (unsigned)(uint8_t)gPramPanic[1],
+	      (unsigned)(uint8_t)gPramPanic[2], (unsigned)(uint8_t)gPramPanic[3]);
 }
 
 void
@@ -706,6 +739,40 @@ uke_panic_flush(const char *message)
 	if (!published) {
 		published = 1;
 		uke_panic_publish(message);
+#if UKE_LOG_USERDATA && defined(UKE_LOG_DRIVER_MANAGED)
+		if (ukeShengLog && ukeUfsOpen && ukeUfsBlocks >= UKE_UFS_RECORD_BLOCKS && native_ufs_log_panic()) {
+			static const char banner[] = "\n=== UKE PANIC ===\n";
+			const size_t bannerLen = sizeof(banner) - 1;
+			size_t msgLen = 0;
+			while (message[msgLen] != '\0' && msgLen < 768) {
+				msgLen++;
+			}
+			const size_t tailReserve = bannerLen + msgLen + 1;
+			const size_t snapCap = UKE_UFS_PAYLOAD_BYTES > tailReserve ? UKE_UFS_PAYLOAD_BYTES - tailReserve : 0;
+			size_t usedBytes = 0;
+			for (size_t i = 0; i < UKE_UFS_RECORD_BYTES; i++) {
+				ukeUfsPanicBuffer[i] = 0;
+			}
+			if (snapCap > 0) {
+				usedBytes = uke_snapshot(ukeUfsPanicBuffer + 32, snapCap);
+			}
+			uke_byte_copy(ukeUfsPanicBuffer + 32 + usedBytes, banner, bannerLen);
+			usedBytes += bannerLen;
+			uke_byte_copy(ukeUfsPanicBuffer + 32 + usedBytes, message, msgLen);
+			usedBytes += msgLen;
+			ukeUfsPanicBuffer[32 + usedBytes] = '\n';
+			usedBytes += 1;
+			uke_byte_copy(ukeUfsPanicBuffer, "UKELLOG1", 8);
+			*(uint64_t *)(ukeUfsPanicBuffer + 8) = ukeUfsSeq + 1;
+			*(uint32_t *)(ukeUfsPanicBuffer + 16) = (uint32_t)usedBytes;
+			*(uint32_t *)(ukeUfsPanicBuffer + 20) = uke_crc32(ukeUfsPanicBuffer + 32, usedBytes);
+			__asm__ volatile("dsb sy" ::: "memory");
+			uint64_t cursor = (ukeUfsCursor + UKE_UFS_RECORD_BLOCKS) % ukeUfsBlocks;
+			cursor -= cursor % UKE_UFS_RECORD_BLOCKS;
+			(void)native_ufs_log_write(cursor, UKE_UFS_RECORD_BLOCKS, ukeUfsPanicBuffer);
+			(void)native_ufs_log_sync();
+		}
+#endif
 	}
 	if (flushing || gPanicBase == 0 || gPanicSize < 8 + used) {
 		return;
