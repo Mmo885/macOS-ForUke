@@ -103,7 +103,6 @@ bool windowInit() {
     if (&native_ufs_extra_va == nullptr || &native_ufs_extra_iova == nullptr ||
         &native_ufs_extra_bytes == nullptr || &native_ufs_extra_uncached == nullptr ||
         !native_ufs_extra_va || !native_ufs_extra_iova || !native_ufs_extra_bytes ||
-        !native_ufs_extra_uncached ||
         uint64_t(native_ufs_extra_iova) + native_ufs_extra_bytes > (1ULL << 32)) return false;
 
     gArena.blocks = static_cast<Arena::Block *>(IOMalloc(kDmaBlocks * sizeof(Arena::Block)));
@@ -113,7 +112,8 @@ bool windowInit() {
     gArena.bytes = native_ufs_extra_bytes;
     gArena.blocks[0] = {0, native_ufs_extra_bytes, false};
     gArena.count = 1;
-    printf("UKE WIFI AHB: uncached DMA window iova=%08llx bytes=%lu\n",
+    printf("UKE WIFI AHB: %s DMA window iova=%08llx bytes=%lu\n",
+           native_ufs_extra_uncached ? "uncached-wc" : "cached-coherent",
            (unsigned long long)gArena.iova, (unsigned long)gArena.bytes);
     return true;
 }
@@ -244,6 +244,7 @@ bool msiSpiAttach() {
 // bits are translated here.
 uint64_t gPollCalls, gPollGapMaxMs, gStepMaxMs;
 uint32_t gLogSuppressed;
+volatile uint32_t gResumeDrainRounds;
 void pollGl() {
     const uint64_t now = nowMs();
     static uint64_t last;
@@ -251,6 +252,11 @@ void pollGl() {
     last = now;
     ++gPollCalls;
     uint32_t pending = __atomic_exchange_n(&gMsiPending, 0u, __ATOMIC_ACQ_REL);
+    uint32_t drain = __atomic_load_n(&gResumeDrainRounds, __ATOMIC_ACQUIRE);
+    if (drain > 0) {
+        __atomic_compare_exchange_n(&gResumeDrainRounds, &drain, drain - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        pending = 0xffffffffu;
+    }
     if (nw_board) nw_wifi_irq_pending(pending);
     else for (unsigned vector = 0; pending; ++vector, pending >>= 1)
         if (pending & 1u) lx_irq_raise(0x400 + vector);
@@ -671,6 +677,7 @@ void controlSelfTestStep(void) {
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiNet.cpp");
 extern "C" void sheng_wifi_net_start(const uint8_t mac[6]);
+extern "C" void sheng_wifi_awdl_start(const uint8_t mac[6]) __attribute__((weak_import));
 
 extern "C" void native_wifi_logf(int level, const char *fmt, ...) {
     static unsigned logCount;
@@ -712,6 +719,7 @@ void networkStartStep(void) {
         if (registered) {printf("UKE WIFI NET: classes not registered: %d\n", (int)registered); state = 2; return;}
     }
     sheng_wifi_net_start(status.mac);
+    if (sheng_wifi_awdl_start) sheng_wifi_awdl_start(status.mac);
     printf("UKE WIFI NET: en0 started with %02x:%02x:%02x:%02x:%02x:%02x (eth=%u)\n",
            status.mac[0], status.mac[1], status.mac[2], status.mac[3], status.mac[4], status.mac[5], ethEnabled);
     state = 1;
@@ -768,11 +776,18 @@ extern "C" int uke_wifi_ath11k_start(void) {
     return started;
 }
 
+extern "C" void uke_wifi_sleep_resume(void) {
+    __atomic_store_n(&gResumeDrainRounds, 8u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMsiPending, 0xffffffffu, __ATOMIC_RELEASE);
+    printf("UKE WIFI AHB: sleep resume MSI drain armed\n");
+}
+
 // Called from the WPSS worker next to lx_pump: one step of the module's own
 // lifecycle (control poll, dispatcher, station run) plus the bring-up probes.
 extern "C" void uke_wifi_station_step(void) {
     const uint64_t began = nowMs();
     nw_wifi_step();
+    if (__atomic_load_n(&gResumeDrainRounds, __ATOMIC_ACQUIRE) > 0) uke_wifi_ahb_wake();
     const uint64_t elapsed = nowMs() - began;
     if (elapsed > gStepMaxMs) gStepMaxMs = elapsed;
     // The one-shot self-test session is retired: it held the single control

@@ -22,6 +22,7 @@
 #include "UkeFs19xxPreset.h"
 
 extern "C" {
+extern kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
 volatile int32_t native_audio_probe_stats[8];
 volatile int32_t native_mic_stats[16];
 volatile int32_t native_mic_capture[8];
@@ -33,16 +34,19 @@ extern kmod_info_t g_kernel_kmod_info;
 namespace {
 constexpr uint32_t kPort = 0x2001u;
 constexpr uint32_t kRate = SHENG_AUDIO_RATE;
-constexpr uint32_t kPeriodFrames = SHENG_AUDIO_PERIOD_FRAMES;
+// Low-latency macOS CoreAudio defaults (aligned with UniXNU-sheng#182):
+// 2 ms ADSP period (96 frames), 3 in-flight (6 ms), 24 ms lead (1152 frames, safely covering
+// macOS's 1024-frame 21.3 ms IO cycle while cutting ~276 ms of legacy iOS latency).
+constexpr uint32_t kPeriodFrames = 96u;
 constexpr uint32_t kDspChannels = 4u;
 constexpr uint32_t kPeriodBytes = kPeriodFrames * kDspChannels * 2u;
-constexpr uint32_t kCapOffset = 32768u; /* Second half of 64 KiB DMA buffer (playback uses 8*3840=30720 B) */
-constexpr uint32_t kCapBytes = kPeriodFrames * 2u; /* Mono 16-bit 48 kHz = 960 B */
+constexpr uint32_t kCapOffset = 32768u; /* Second half of 64 KiB DMA buffer */
+constexpr uint32_t kCapBytes = kPeriodFrames * 2u; /* Mono 16-bit 48 kHz = 192 B */
 constexpr uint32_t kCapSlots = 8u;
 constexpr uint32_t kRingFrames = SHENG_AUDIO_RING_FRAMES;
-constexpr uint32_t kLeadFrames = 14400u;
+constexpr uint32_t kLeadFrames = 1152u; /* 24 ms default (overrideable via audio-lead-ms) */
 constexpr uint32_t kDmaSlots = 8u;
-constexpr uint32_t kInFlight = 4u;
+constexpr uint32_t kInFlight = 3u;
 constexpr uint32_t kBufferBytes = 65536u;
 constexpr uint64_t kLowBuffer = 0xd0000000ULL;
 constexpr uint64_t kSmmuBase = 0x15000000ULL;
@@ -557,8 +561,11 @@ bool setupSharedRings() {
     mach_timebase_info_data_t tb;
     clock_timebase_info(&tb);
     ShengAudioControl *c = gAudio.ctl;
+    uint32_t leadMs = 0;
+    const uint32_t leadFrames = (PE_parse_boot_argn("audio-lead-ms", &leadMs, sizeof leadMs) && leadMs >= 4u && leadMs <= 300u)
+                                    ? (leadMs * (kRate / 1000u)) : kLeadFrames;
     c->rate = kRate; c->out_channels = SHENG_AUDIO_OUT_CHANNELS; c->in_channels = SHENG_AUDIO_IN_CHANNELS;
-    c->period_frames = kPeriodFrames; c->ring_frames = kRingFrames; c->lead_frames = kLeadFrames;
+    c->period_frames = kPeriodFrames; c->ring_frames = kRingFrames; c->lead_frames = leadFrames;
     const uint64_t num = 1000000000ULL * tb.denom;
     c->ticks_per_frame_q32 = div128_64(num >> 32, num << 32, (uint64_t)kRate * tb.numer);
     c->out_anchor_host = mach_absolute_time(); c->in_anchor_host = c->out_anchor_host;
@@ -1039,5 +1046,6 @@ extern "C" void uke_audio_probe(void) {
     unsigned adsp = 0;
     if (!PE_parse_boot_argn("adsp", &adsp, sizeof adsp) || adsp < 2u) return;
     thread_t th = nullptr;
-    if (kernel_thread_start(worker, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
+    // Run audio DSP feeder at MAXPRI_KERNEL (95) to avoid underruns under heavy UI/gaming load.
+    if (kernel_thread_start_priority(worker, nullptr, 95, &th) == KERN_SUCCESS) thread_deallocate(th);
 }

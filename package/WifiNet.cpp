@@ -50,6 +50,9 @@ extern "C" uint64_t mach_continuous_time(void);
 extern "C" bool sheng_ethernet_wifi_attach(int (*output)(mbuf_t), int (*request)(unsigned long, void *),
                                            int (*kernelRequest)(unsigned long, void *, void *, uint32_t)) __attribute__((weak_import));
 extern "C" void sheng_ethernet_wifi_link(bool up) __attribute__((weak_import));
+extern "C" void sheng_ethernet_wifi_speed(uint64_t bps) __attribute__((weak_import));
+extern "C" void sheng_wifi_awdl_radio_power(int on) __attribute__((weak_import));
+extern "C" void sheng_wifi_awdl_sleep_quiesce(void) __attribute__((weak_import));
 extern "C" ifnet_t sheng_ethernet_ifnet(void) __attribute__((weak_import));
 extern "C" volatile int sheng_ethernet_state __attribute__((weak_import));
 
@@ -75,7 +78,7 @@ enum {
   kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20, kAssociateResult = 21,
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
   kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kChannelsInfo = 207, kHwSupportedChannels = 254,
-  kBeaconScanCache = 390,
+  kBeaconScanCache = 390, kVirtualIfState = 503,
 };
 // events
 enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };
@@ -140,6 +143,7 @@ ifnet_t current_ifnet() {
 lck_grp_t *gGrp;
 lck_mtx_t *gLock;
 bool gPower = true;
+bool gSleepSavedPower;
 bool gLinkSuppressed;   // hide the old station snapshot while an explicit disconnect drains
 bool gKeyed;   // the last join used a passphrase
 uint32_t gRxFrames, gRxErrors; int gRxLastError;
@@ -328,7 +332,7 @@ mbuf_t allocate_rx(size_t length) {
   if (length <= 2048) {
     if (!gRxSpare) {
       unsigned chunks = 1;
-      if (!mbuf_allocpacket_list(16, MBUF_DONTWAIT, 2048, &chunks, &gRxSpare)) gRxBulkAllocations++;
+      if (!mbuf_allocpacket_list(32, MBUF_DONTWAIT, 2048, &chunks, &gRxSpare)) gRxBulkAllocations++;
     }
     if (gRxSpare) {
       mbuf_t packet = gRxSpare; gRxSpare = mbuf_nextpkt(packet);
@@ -391,7 +395,7 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
 }
 int flat_read(void *context, size_t offset, void *destination, size_t length) { memcpy(destination, static_cast<uint8_t *>(context) + offset, length); return 0; }
 void on_rx(const uint8_t *eth, size_t length) { on_rx_packet(const_cast<uint8_t *>(eth), length, flat_read); }
-const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx, flush_rx, on_rx_packet, on_link_update };
+const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx, flush_rx, on_rx_packet, on_link_update, nullptr };
 
 // ---- the interface ----
 int mbuf_read(void *context, size_t offset, void *destination, size_t length) { return mbuf_copydata(static_cast<mbuf_t>(context), offset, length, destination); }
@@ -484,6 +488,19 @@ int map_state(unsigned s) { switch (s) { case NW_STA_SCANNING: return 1; case NW
 
 int request_scan(const nw_wifi_status &st, const uint8_t *ssid, unsigned length, bool refresh_cache) {
   if (!gPower) return ENETDOWN;
+  nw_wifi_status phys{};
+  nw_wifi_status_get(&phys);
+  if (phys.state == NW_STA_OFF) {
+    log(4, "wifi-net: radio unexpectedly OFF on scan, re-enabling");
+    nw_wifi_power(1);
+    sheng_wifi_wake();
+    for (unsigned waited = 0; waited < 300; waited += 20) {
+      IOSleep(20);
+      nw_wifi_status_get(&phys);
+      if (phys.state != NW_STA_OFF) break;
+      sheng_wifi_wake();
+    }
+  }
   if (gLinkSuppressed) {
     nw_wifi_status current; nw_wifi_status_get(&current);
     if (current.state >= NW_STA_AUTH) return EBUSY; // preserve pending teardown
@@ -572,6 +589,12 @@ int apple80211(bool set, apple80211req &rq, bool kernelBuf = false) {
       memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a);
       return r ? EINVAL : 0; }
     case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); disconnect_user(); return 0;
+    case kVirtualIfState: {
+      static uint32_t gVirtualIfState[5];
+      if (rq.req_len != sizeof gVirtualIfState || !rq.req_data) return EINVAL;
+      if (copy_in(rq, gVirtualIfState, sizeof gVirtualIfState, kernelBuf)) return EFAULT;
+      return 0;
+    }
     case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
     default: return EOPNOTSUPP;
     }
@@ -889,6 +912,8 @@ void trafficLog(void *, wait_result_t) {
           static_cast<unsigned long long>(control.flush_again));
     }
     if (st.state != NW_STA_UP) continue;
+    if (gUsingEthernet && sheng_ethernet_wifi_speed && st.tx_rate_100kbps)
+      sheng_ethernet_wifi_speed(static_cast<uint64_t>(st.tx_rate_100kbps) * 100000ULL);
     check_input(); if (diagnostics && second % 10 == 0) log_traffic();
   }
 }
@@ -976,4 +1001,64 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
     t = nullptr; if (kernel_thread_start(trafficLog, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t); }
   log(6, "wifi-net: en0 is up, hardware address %02x:%02x:%02x:%02x:%02x:%02x, capabilities 0x%x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
       ifnet_capabilities_enabled(ifp));
+}
+
+extern "C" void uke_wifi_net_sleep(void) {
+  if (sheng_wifi_awdl_sleep_quiesce) sheng_wifi_awdl_sleep_quiesce();
+  if (!gPower) return;
+  __atomic_store_n(&gSleepSavedPower, true, __ATOMIC_RELEASE);
+  nw_wifi_power(0);
+  sheng_wifi_wake();
+  // nw_wifi_power(0) sets status.state = NW_STA_OFF immediately while queuing
+  // dev_close() on the WPSS worker; wait until radio.pending clears so the
+  // radio is actually stopped before IOCPUSleepKernel suspends CPUs.
+  unsigned waited = 0;
+  for (; waited < 1500; waited += 10) {
+    if (!nw_wifi_power_pending()) break;
+    sheng_wifi_wake();
+    IOSleep(10);
+  }
+  IOSleep(50);
+  log(6, "wifi-net: sleep radio off settled (waited=%ums pending=%d)", waited, nw_wifi_power_pending());
+}
+
+extern "C" void uke_wifi_net_resume(void) {
+  __atomic_store_n(&gCacheRefreshAfter, 0u, __ATOMIC_RELEASE);
+  gScanCursor = 0;
+  gBeaconScanCursor = 0;
+  if (__atomic_exchange_n(&gScanning, 0u, __ATOMIC_ACQ_REL)) {
+    log(6, "wifi-net: clearing stale scan flag after sleep");
+    post_event(kEvScanDone, nullptr, 0);
+  }
+  if (__atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL)) {
+    gAssocResult = kAssocFailed;
+    post_association_result();
+  }
+  const bool hadSaved = __atomic_exchange_n(&gSleepSavedPower, false, __ATOMIC_ACQ_REL);
+  nw_wifi_status st{};
+  nw_wifi_status_get(&st);
+  if ((hadSaved || st.state == NW_STA_OFF) && gPower) {
+    log(6, "wifi-net: restoring radio after sleep (saved=%u state=%u)", hadSaved, st.state);
+    gLinkSuppressed = false;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+      if (attempt > 0) {
+        log(4, "wifi-net: radio still OFF after wake (attempt %u), retrying power on", attempt);
+        IOSleep(150);
+      }
+      nw_wifi_power(1);
+      sheng_wifi_wake();
+      unsigned waited = 0;
+      for (; waited < 1000; waited += 20) {
+        IOSleep(20);
+        if (!nw_wifi_power_pending()) break;
+        sheng_wifi_wake();
+      }
+      nw_wifi_status_get(&st);
+      log(6, "wifi-net: radio restore attempt=%u waited=%ums pending=%d state=%u",
+          attempt, waited, nw_wifi_power_pending(), st.state);
+      if (!nw_wifi_power_pending() && st.state != NW_STA_OFF) break;
+    }
+    post_event(kEvPowerChanged, nullptr, 0);
+  }
+  sheng_wifi_wake();
 }

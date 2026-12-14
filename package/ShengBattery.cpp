@@ -13,7 +13,9 @@
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
+#include <IOKit/pwr_mgt/IOPMPrivate.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
@@ -102,8 +104,17 @@ public:
 };
 OSDefineMetaClassAndStructors(UkeBatteryInbox, IOInterruptEventSource)
 
+// Child IOService matched by macOS 27.3 powerd ("AppleSmartBatteryPack", ID=0)
+// to locate BatteryData for Battery Health Management (BHM).
+class AppleSmartBatteryPack : public IOService {
+    OSDeclareDefaultStructors(AppleSmartBatteryPack)
+};
+OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService)
+
 class ShengBattery : public IOPMPowerSource {
     OSDeclareDefaultStructors(ShengBattery)
+    AppleSmartBatteryPack *packNode = nullptr;
+    bool packPublished = false;
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *request = nullptr, *refresh = nullptr, *authTimer = nullptr;
     IOTimerEventSource *ucsiTimer = nullptr;
@@ -120,6 +131,7 @@ class ShengBattery : public IOPMPowerSource {
     bool ucsiActive = false;
     bool ucsiNotifyPending = false;
     int usbOnline = -1;
+    int8_t lastAcNotified = -1;
     uint32_t ccGeneration = 0, ccRequestGeneration = 0;
     int ccLane = -1;
     bool ccPending = false, ccUnavailable = false;
@@ -514,6 +526,15 @@ class ShengBattery : public IOPMPowerSource {
         sheng_battmgr_snapshot(&bm, &s);
         setBatteryInstalled(s.present);
         setExternalConnected(s.external);
+        const int8_t acState = s.external ? 1 : 0;
+        if (acState != lastAcNotified) {
+            if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+                const UInt32 acMsg = kIOPMSetACAdaptorConnected | (s.external ? kIOPMSetValue : 0u);
+                root->receivePowerNotification(acMsg);
+                lastAcNotified = acState;
+                printf("UKE BATTERY: notified PMRD AC=%u\n", (unsigned)acState);
+            }
+        }
         // powerd clamps rising display capacity when raw external power is absent.
         flag("AppleRawExternalConnected", s.external);
         setExternalChargeCapable(s.external);
@@ -567,14 +588,23 @@ class ShengBattery : public IOPMPowerSource {
         text("Manufacturer", "Xiaomi");
         text("DeviceName", "BP4Y");
         text("Serial", "UKE-SM7675-8850");
+        text("Battery Serial", "UKE-SM7675-8850");
         text("BatterySerialNumber", "UKE-SM7675-8850");
+        text("Hardware Serial Number", "UKE-SM7675-8850");
         text("Chemistry", s.technology == 3 ? "Li-poly" : "Li-ion");
 
-        OSDictionary *battData = OSDictionary::withCapacity(12);
+        OSDictionary *battData = OSDictionary::withCapacity(20);
         if (battData) {
             dictNum(battData, "StateOfCharge", s.percent);
             dictStr(battData, "Serial", "UKE-SM7675-8850");
+            dictStr(battData, "Battery Serial", "UKE-SM7675-8850");
             if (s.design_mah > 0) dictNum(battData, "DesignCapacity", s.design_mah);
+            if (s.full_mah > 0) {
+                dictNum(battData, "AppleRawMaxCapacity", s.full_mah);
+                dictNum(battData, "NominalChargeCapacity", s.full_mah);
+            }
+            dictNum(battData, "MaxCapacity", 100);
+            dictNum(battData, "PermanentFailureStatus", (s.health == 3 || s.health == 5) ? 1 : 0);
             if (s.cycles > 0) dictNum(battData, "CycleCount", s.cycles);
             if (s.voltage_mv > 0) {
                 dictNum(battData, "Voltage", s.voltage_mv);
@@ -589,6 +619,39 @@ class ShengBattery : public IOPMPowerSource {
             const OSSymbol *bkey = OSSymbol::withCString("BatteryData");
             if (bkey) setPSProperty(bkey, battData);
             OSSafeReleaseNULL(bkey);
+
+            if (!packNode) {
+                AppleSmartBatteryPack *pack = OSTypeAlloc(AppleSmartBatteryPack);
+                if (pack && pack->init()) {
+                    pack->setName("AppleSmartBatteryPack");
+                    if (pack->attach(this) && pack->start(this)) {
+                        packNode = pack;
+                    } else {
+                        pack->detach(this);
+                        pack->release();
+                    }
+                } else if (pack) {
+                    pack->release();
+                }
+            }
+            if (packNode) {
+                packNode->setProperty("ID", 0ULL, 32);
+                packNode->setProperty("BatteryInstalled", s.present ? kOSBooleanTrue : kOSBooleanFalse);
+                packNode->setProperty("Serial", "UKE-SM7675-8850");
+                packNode->setProperty("Battery Serial", "UKE-SM7675-8850");
+                packNode->setProperty("BatterySerialNumber", "UKE-SM7675-8850");
+                packNode->setProperty("Hardware Serial Number", "UKE-SM7675-8850");
+                packNode->setProperty("MaxCapacity", 100ULL, 32);
+                packNode->setProperty("CycleCount", (unsigned long long)(s.cycles >= 0 ? s.cycles : 0), 32);
+                packNode->setProperty("PermanentFailureStatus", (s.health == 3 || s.health == 5) ? 1ULL : 0ULL, 32);
+                packNode->setProperty("MaximumCapacityPercent", (unsigned long long)(s.soh > 0 ? s.soh : 100), 32);
+                if (s.design_mah > 0) packNode->setProperty("DesignCapacity", (unsigned long long)s.design_mah, 32);
+                if (s.full_mah > 0) {
+                    packNode->setProperty("AppleRawMaxCapacity", (unsigned long long)s.full_mah, 32);
+                    packNode->setProperty("NominalChargeCapacity", (unsigned long long)s.full_mah, 32);
+                }
+                packNode->setProperty("BatteryData", battData);
+            }
             battData->release();
         }
 
@@ -635,23 +698,40 @@ class ShengBattery : public IOPMPowerSource {
         recordRaw();
         if (!published && !s.charge_known) return;  // no charge reading yet: 0 % would read as an empty battery
         if (!published) {
+            // Publish AppleSmartBatteryPack (ID=0) before ShengBattery so powerd
+            // finds pack BatteryData immediately when the power source appears.
+            if (packNode && !packPublished) {
+                packPublished = true;
+                packNode->registerService();
+            }
             // The properties are in place before anyone finds the service.
             published = true;
             registerService();
             native_battery_stats[0] = 4;
         }
         updateStatus();
-        printf("UKE BATTERY: cycle=%u pct=%d.%02d%% %dmV %dmA temp=%d soh=%d%% full=%d/%dmAh cyc=%d auth=%d bap=%d ext=%d chg=%d ut=%d rt=%d proto=%s %dW(live=%dW max=%dW apdo=%dW) vbus=%dmV/%dmA lim=%dmA cp=%dmV/%dmA pdv=%d ffc=%d tl=%d sets=%u rc=%d mipps=%u/%u/%x/%x\n",
-               bm.cycles_done, s.percent, s.soc_decimal >= 0 ? s.soc_decimal : 0,
-               s.voltage_mv, s.current_ma, s.temperature, s.soh,
-               s.full_mah, s.design_mah, s.cycles, s.authentic, s.bap_match, s.external, s.charging,
-               s.usb_type, s.real_type,
-               sheng_battmgr_protocol_name(s.protocol), s.adapter_watts, s.live_watts,
-               s.power_max_watts, s.apdo_max_watts, s.adapter_mv, s.adapter_ma,
-               s.input_limit_ma, s.cp_mv, s.cp_ma, s.pd_verified, s.fastchg_mode, s.thermal_level, bm.limit_sets, bm.limit_result,
-               auth.state, auth.adapter_verified,
-               (auth.diagnostic_valid >> ChargeAdapterSvid) & 1 ? (unsigned)auth.diagnostic[ChargeAdapterSvid] : 0u,
-               (auth.diagnostic_valid >> ChargePdo2) & 1 ? (unsigned)auth.diagnostic[ChargePdo2] : 0u);
+        static int lastLogPct = -100, lastLogExt = -1, lastLogChg = -1, lastLogProto = -1, lastLogPdv = -1;
+        uint32_t battDbg = 0;
+        PE_parse_boot_argn("uke-batt-debug", &battDbg, sizeof(battDbg));
+        const int pctDiff = s.percent - lastLogPct;
+        const bool stateChanged = (lastLogExt != (int)s.external) || (lastLogChg != (int)s.charging) ||
+                                  (lastLogProto != (int)s.protocol) || (lastLogPdv != (int)s.pd_verified) ||
+                                  pctDiff >= 5 || pctDiff <= -5;
+        if (battDbg || bm.cycles_done <= 1 || stateChanged) {
+            lastLogPct = s.percent; lastLogExt = s.external; lastLogChg = s.charging;
+            lastLogProto = s.protocol; lastLogPdv = s.pd_verified;
+            printf("UKE BATTERY: cycle=%u pct=%d.%02d%% %dmV %dmA temp=%d soh=%d%% full=%d/%dmAh cyc=%d auth=%d bap=%d ext=%d chg=%d ut=%d rt=%d proto=%s %dW(live=%dW max=%dW apdo=%dW) vbus=%dmV/%dmA lim=%dmA cp=%dmV/%dmA pdv=%d ffc=%d tl=%d sets=%u rc=%d mipps=%u/%u/%x/%x\n",
+                   bm.cycles_done, s.percent, s.soc_decimal >= 0 ? s.soc_decimal : 0,
+                   s.voltage_mv, s.current_ma, s.temperature, s.soh,
+                   s.full_mah, s.design_mah, s.cycles, s.authentic, s.bap_match, s.external, s.charging,
+                   s.usb_type, s.real_type,
+                   sheng_battmgr_protocol_name(s.protocol), s.adapter_watts, s.live_watts,
+                   s.power_max_watts, s.apdo_max_watts, s.adapter_mv, s.adapter_ma,
+                   s.input_limit_ma, s.cp_mv, s.cp_ma, s.pd_verified, s.fastchg_mode, s.thermal_level, bm.limit_sets, bm.limit_result,
+                   auth.state, auth.adapter_verified,
+                   (auth.diagnostic_valid >> ChargeAdapterSvid) & 1 ? (unsigned)auth.diagnostic[ChargeAdapterSvid] : 0u,
+                   (auth.diagnostic_valid >> ChargePdo2) & 1 ? (unsigned)auth.diagnostic[ChargePdo2] : 0u);
+        }
     }
     void counters() {
         native_battery_stats[6] = (int32_t)bm.cycles_done;
@@ -915,6 +995,10 @@ public:
         OSSafeReleaseNULL(ccTimer);
         OSSafeReleaseNULL(altModeTimer);
         OSSafeReleaseNULL(loop);
+        if (packNode) {
+            packNode->detach(this);
+            OSSafeReleaseNULL(packNode);
+        }
         if (ringLock) IOSimpleLockFree(ringLock);
         IOPMPowerSource::free();
     }

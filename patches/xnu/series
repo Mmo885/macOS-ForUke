@@ -235,3 +235,25 @@ zzzzzzzzzzzzzzzzzzzzzzzzzz-uke-usb-enumeration-power.patch
 # probe (patch-xnu-entry-probe.py) asked the same questions without touching the kernel source:
 # b185 (pre-marks kernel, checkpoint at _PE_init_platform) self-reset, the marks kernel did not.
 zzzzzzzzzz-sheng-sigp-reinit-assert.patch
+
+# uke-iris-kernel-segments: map __UNIXNU_EXEC/__UNIXNU_RO/__UNIXNU_RW in arm_vm_init.c
+# and declare their segment order/protections in makedefs/MakeInc.def so board drivers'
+# __UNIXNU_RO,__const and embedded Iris VPU firmware (__UNIXNU_RO,__firmware) are mapped
+# before early boot reads them (otherwise EL1 L3 fault in kernel static region).
+../xnu-12377/uke-iris-kernel-segments.patch
+
+# uke-platform-sleep: ArmCpu platform sleep hook in ml_arm_sleep + SIGP resume recovery
+# + live uke_platform_sleep_ready() gate in IOPMrootDomain (sleep-disabled=1 until armed).
+../xnu-12377/uke-platform-sleep.patch
+
+# macos-corebrightness-physical-blcontrol: return hv_vmm_present=0 to corebrightnessd so
+# macOS CoreBrightness drives AppleARMBacklight directly without a polling userspace bridge.
+../xnu-12377/macos-corebrightness-physical-blcontrol.patch
+
+# uke-idle-timer-rearm: bound idle_proximate_timer_wfe under Gunyah vGIC and rearm the
+# virtual timer instead of asserting ipending==true (prevents silent panic on sleep resume).
+../xnu-12377/uke-idle-timer-rearm.patch
+
+# macos-awdl-wifip2pd-unblock: remove /usr/libexec/wifip2pd from native_deny_exec so
+# real macOS 27 wifip2pd starts and drives awdl0 / AirDrop.
+../xnu-12377/macos-awdl-wifip2pd-unblock.patch

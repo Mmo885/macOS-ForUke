@@ -119,8 +119,12 @@ class Layout:
         info = self.roots['__PRELINK_INFO']
         info['va'] = self.allocate(info['size'])
         info['fileoff'] = info['va'] - cache.base
-        for name in ('__KLDDATA', '__BOOTDATA'):
+        for name in ('__KLDDATA', '__BOOTDATA', '__UNIXNU_EXEC', '__UNIXNU_RO', '__UNIXNU_RW'):
+            if not any(s['name'] == name for s in native.segments):
+                continue
             segment = self.segment(name)
+            if not segment['size']:
+                continue
             address = self.allocate(segment['size'])
             self.reserve(name, address)
             self.roots[name] = dict(segment, va=address, fileoff=address-cache.base,
