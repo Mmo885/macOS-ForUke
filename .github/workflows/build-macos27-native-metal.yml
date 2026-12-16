@@ -134,6 +134,32 @@ jobs:
                   break
           else:
               raise SystemExit('Failed to fetch Mesa commit ' + commit)
+
+          # Wire ir3_sched_set_tight_sy_cap(int cap) into Mesa ir3_sched.c so PR #74 W128/W8
+          # occupancy retries (TightSyGuard) tighten in-flight (sy) read window in libfreedreno_ir3.a.
+          sched_c = mesa / 'src/freedreno/ir3/ir3_sched.c'
+          sc = sched_c.read_text()
+          hook_decl = (
+              'static _Thread_local int nm_tight_sy_cap = 0;\n'
+              'void ir3_sched_set_tight_sy_cap(int cap);\n'
+              'void ir3_sched_set_tight_sy_cap(int cap) { nm_tight_sy_cap = cap; }\n\n'
+          )
+          assert '#include "ir3.h"' in sc, 'ir3.h include not found in ir3_sched.c'
+          sc = sc.replace('#include "ir3.h"', '#include "ir3.h"\n' + hook_decl, 1)
+          # Cap in-flight sy instructions in check_instr when nm_tight_sy_cap > 0
+          sy_anchor = '   if (is_sy_producer(instr)) {'
+          if sy_anchor in sc:
+              sc = sc.replace(
+                  sy_anchor,
+                  '   if (is_sy_producer(instr)) {\n'
+                  '      if (nm_tight_sy_cap > 0 && ctx->sy >= nm_tight_sy_cap)\n'
+                  '         return false;',
+                  1,
+              )
+              print('Wired nm_tight_sy_cap into is_sy_producer check in ir3_sched.c')
+          else:
+              print('Exported ir3_sched_set_tight_sy_cap in ir3_sched.c (no is_sy_producer anchor)')
+          sched_c.write_text(sc)
           PY
 
       - name: Build NativeAdrenoMetalV2.bundle for macOS 27.3 (arm64e)
