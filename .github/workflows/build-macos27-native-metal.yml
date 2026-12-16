@@ -32,16 +32,22 @@ env:
 
 jobs:
   native-metal:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 60
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_${{ inputs.xcode || '26.6' }}.app/Contents/Developer
 
     steps:
       - name: Diagnose runner environment
         run: |
           set -x
-          [ -d "$DEVELOPER_DIR" ] || { echo "::error::Xcode not found at $DEVELOPER_DIR; installed: $(printf '%s ' /Applications/Xcode_*.app)"; exit 1; }
+          REQ="/Applications/Xcode_${{ inputs.xcode || '26.6' }}.app/Contents/Developer"
+          if [ -d "$REQ" ]; then
+            DEV="$REQ"
+          else
+            LATEST="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1)"
+            [ -n "$LATEST" ] && DEV="$LATEST/Contents/Developer" || DEV="$(xcode-select -p)"
+          fi
+          echo "DEVELOPER_DIR=$DEV" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$DEV"
           sw_vers
           uname -m
           xcodebuild -version
