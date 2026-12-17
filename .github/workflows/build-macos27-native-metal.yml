@@ -1,6 +1,6 @@
 name: build-macos27-native-metal
 
-# Build standalone NativeMetal (UniXNU/NativeMetal@76d563d0 PR #74 + A732 patch — NativeAdrenoMetalV2,
+# Build standalone NativeMetal (UniXNU/NativeMetal@9ab2d5af PR #74+#75 + A732 patch — NativeAdrenoMetalV2,
 # direct AIR -> NIR -> IR3 -> PM4 without metal2vulkan/Turnip) for macOS 27.3 (26C5035r, arm64e).
 
 on:
@@ -16,7 +16,7 @@ on:
       native_metal_commit:
         description: 'UniXNU/NativeMetal commit'
         required: true
-        default: '76d563d0354f72b1336e67c52d507fd36b90513a'
+        default: '9ab2d5afa41a32601cbdb9a6d870a22409c403e9'
       xcode:
         description: 'Xcode version on macos-26 (/Applications/Xcode_<version>.app)'
         required: true
@@ -75,9 +75,9 @@ jobs:
           set -x
           rm -rf drivers/NativeMetal
           git clone --no-checkout https://github.com/UniXNU/NativeMetal.git drivers/NativeMetal
-          git -C drivers/NativeMetal fetch --depth 1 origin "${{ inputs.native_metal_commit || '76d563d0354f72b1336e67c52d507fd36b90513a' }}"
+          git -C drivers/NativeMetal fetch --depth 1 origin "${{ inputs.native_metal_commit || '9ab2d5afa41a32601cbdb9a6d870a22409c403e9' }}"
           git -C drivers/NativeMetal checkout --detach FETCH_HEAD
-          git -C drivers/NativeMetal apply "$GITHUB_WORKSPACE/device/.github/patches/a732-on-76d563d0.patch"
+          git -C drivers/NativeMetal apply "$GITHUB_WORKSPACE/device/.github/patches/a732-on-9ab2d5af.patch"
           git -C drivers/NativeMetal rev-parse HEAD
           git -C drivers/NativeMetal diff --stat
 
@@ -115,7 +115,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: macos27-native-metal-v2-${{ runner.arch }}-${{ inputs.native_metal_commit || '76d563d0354f72b1336e67c52d507fd36b90513a' }}
+          key: macos27-native-metal-v2-${{ runner.arch }}-${{ inputs.native_metal_commit || '9ab2d5afa41a32601cbdb9a6d870a22409c403e9' }}
 
       - name: Fetch pinned Mesa source for NativeMetal NIR/IR3 compiler
         working-directory: UniXNU
@@ -355,7 +355,7 @@ jobs:
       - name: Upload NativeAdrenoMetalV2 macOS 27.3 artifact
         uses: actions/upload-artifact@v4
         with:
-          name: macos27-native-metal-76d563d0
+          name: macos27-native-metal-9ab2d5af
           path: |
             UniXNU/build/native-metal-macos27/NativeAdrenoMetalV2.bundle
             UniXNU/build/native-metal-macos27/trust.json
