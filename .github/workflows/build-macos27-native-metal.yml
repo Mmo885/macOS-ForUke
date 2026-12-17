@@ -1,6 +1,6 @@
 name: build-macos27-native-metal
 
-# Build standalone NativeMetal (UniXNU/NativeMetal@9ab2d5af PR #74+#75 + A732 patch — NativeAdrenoMetalV2,
+# Build standalone NativeMetal (UniXNU/NativeMetal@9ab2d5af PR #74+#75+#75 + A732 patch — NativeAdrenoMetalV2,
 # direct AIR -> NIR -> IR3 -> PM4 without metal2vulkan/Turnip) for macOS 27.3 (26C5035r, arm64e).
 
 on:
