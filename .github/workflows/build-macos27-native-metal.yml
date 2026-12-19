@@ -77,7 +77,7 @@ jobs:
           git clone --no-checkout https://github.com/UniXNU/NativeMetal.git drivers/NativeMetal
           git -C drivers/NativeMetal fetch --depth 1 origin "${{ inputs.native_metal_commit || '82c2454f2289ec37954a408a5d9f8cbb690046c2' }}"
           git -C drivers/NativeMetal checkout --detach FETCH_HEAD
-          git -C drivers/NativeMetal apply "$GITHUB_WORKSPACE/device/.github/patches/a732-on-82c2454f.patch"
+          git -C drivers/NativeMetal apply "$GITHUB_WORKSPACE/device/.github/patches/a732-pr81-on-82c2454f.patch"
           git -C drivers/NativeMetal rev-parse HEAD
           git -C drivers/NativeMetal diff --stat
 
@@ -355,7 +355,7 @@ jobs:
       - name: Upload NativeAdrenoMetalV2 macOS 27.3 artifact
         uses: actions/upload-artifact@v4
         with:
-          name: macos27-native-metal-82c2454f
+          name: macos27-native-metal-82c2454f-pr81
           path: |
             UniXNU/build/native-metal-macos27/NativeAdrenoMetalV2.bundle
             UniXNU/build/native-metal-macos27/trust.json
