@@ -43,6 +43,12 @@ volatile uint32_t native_cpufreq_count;
 extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_import));
+void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores) __attribute__((weak_import));
+/* Live CPU/L3/AMP scheduler telemetry exported to UkeDpu9Sysctl.c (kern.unixnu_cpu_sched):
+ * [0..2]=voteMHz[0..2] [3]=l3MHz [4]=l3MaxMHz [5]=memTier [6]=recMask [7]=recChanges */
+volatile uint32_t native_cpufreq_sched_ext[8] = {};
 __attribute__((weak)) bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) {
     (void)out;
     return false;
@@ -133,6 +139,42 @@ void voteDomain(unsigned d) {
         for (unsigned c = 1; c < kDomainCpus[d]; ++c) wr32(w.va, kRegPerfState + c * 4, (uint32_t)level);
     w.voted = level;
     w.votedKHz = khz;
+}
+
+struct L3Levels {
+    uint32_t khz[kLutEntries];
+    uint8_t index[kLutEntries];
+    unsigned count;
+};
+L3Levels gL3Levels;
+
+void buildL3Levels() {
+    gL3Levels.count = 0;
+    if (!gL3.va) return;
+    uint32_t prev = 0;
+    for (unsigned i = 0; i < kLutEntries; ++i) {
+        const uint32_t row = rd32(gL3.va, kRegFreqLut + i * 4), khz = lutKHz(row);
+        if (i > 0 && khz == prev) break;
+        prev = khz;
+        if (gCapKHz && khz > gCapKHz) continue;
+        unsigned at = gL3Levels.count;
+        while (at > 0 && gL3Levels.khz[at - 1] > khz) {
+            gL3Levels.khz[at] = gL3Levels.khz[at - 1];
+            gL3Levels.index[at] = gL3Levels.index[at - 1];
+            --at;
+        }
+        gL3Levels.khz[at] = khz;
+        gL3Levels.index[at] = (uint8_t)i;
+        ++gL3Levels.count;
+    }
+}
+
+void setL3Level(unsigned at) {
+    if (!gL3.va || at >= gL3Levels.count) return;
+    const uint32_t level = gL3Levels.index[at];
+    wr32(gL3.va, kRegL3Vote, level);
+    gL3.voted = (int)level;
+    gL3.votedKHz = gL3Levels.khz[at];
 }
 
 void voteL3() {
@@ -784,10 +826,86 @@ void governorThread(void *, wait_result_t) {
             rec.state_mhz[d] = (uint16_t)(gSnapshot.domain[d].stateKHz / 1000);
             rec.busy_pm[d] = (uint16_t)busy[d];
         }
-        if (gL3.va && gMode >= 3 && gL3.voted < 0 && (rd32(gL3.va, kRegEnable) & 1)) voteL3();
+        if (gL3.va && gMode >= 3 && (rd32(gL3.va, kRegEnable) & 1)) {
+            if (!gL3Levels.count) {
+                buildL3Levels();
+                if (gL3Levels.count) {
+                    setL3Level(gL3Levels.count - 1);
+                } else if (gL3.voted < 0) {
+                    voteL3();
+                }
+            } else if (gMode >= 4) {
+                static unsigned l3Cur = 0;
+                static bool l3Init = false;
+                static uint64_t l3DownNs = 0;
+                if (!l3Init) { l3Cur = gL3Levels.count - 1; l3Init = true; }
+                const uint64_t maxBusy = (busy[2] > busy[1] ? busy[2] : busy[1]) > busy[0]
+                    ? (busy[2] > busy[1] ? busy[2] : busy[1]) : busy[0];
+                unsigned l3Want = 0;
+                if (framing || boost || maxBusy >= 650) {
+                    l3Want = gL3Levels.count - 1;
+                } else if (maxBusy >= 120) {
+                    const uint64_t targetKHz = (uint64_t)gL3Levels.khz[gL3Levels.count - 1] * (maxBusy + 200) / 1000;
+                    while (l3Want + 1 < gL3Levels.count && gL3Levels.khz[l3Want] < targetKHz) ++l3Want;
+                }
+                if (l3Want > l3Cur) {
+                    l3Cur = l3Want; l3DownNs = 0; setL3Level(l3Cur);
+                } else if (l3Want < l3Cur) {
+                    l3DownNs += ns;
+                    if (l3DownNs >= 250000000ull) {
+                        l3Cur = l3Want; l3DownNs = 0; setL3Level(l3Cur);
+                    }
+                } else {
+                    l3DownNs = 0;
+                }
+            }
+        }
         snapshotL3();
         snapshotMemBcm();
         IOLockUnlock(gLock);
+        /* Dynamic big.LITTLE recommended cores mask (sched_perfcontrol_update_recommended_cores):
+         * 0xff = all 8 cores (3xA520 + 4xA720 + 1xX4); 0x7f = park X4 when deeply idle;
+         * 0x07 = E-cores only when panel is off and quiet. Disable via cpufreq-park=0. */
+        {
+            static unsigned parkEnabled = 2u;
+            static uint32_t curRecMask = 0xffu;
+            static uint32_t recChanges = 0u;
+            static uint64_t parkQuietNs = 0u;
+            if (parkEnabled == 2u) {
+                parkEnabled = 1u;
+                PE_parse_boot_argn("cpufreq-park", &parkEnabled, sizeof(parkEnabled));
+            }
+            const bool panelOff = (&native_legacy_panel_off &&
+                __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
+            const bool armReady = (&armcpu_cpu_init_completed == nullptr ||
+                __atomic_load_n(&armcpu_cpu_init_completed, __ATOMIC_ACQUIRE) != 0);
+            uint32_t wantMask = 0xffu;
+            if (parkEnabled && armReady && &sched_perfcontrol_update_recommended_cores) {
+                const bool busyNow = framing || boost || busy[2] >= 200 || busy[1] >= 250 || busy[0] >= 500;
+                if (busyNow) {
+                    parkQuietNs = 0;
+                    wantMask = 0xffu;
+                } else {
+                    parkQuietNs += ns;
+                    if (panelOff && parkQuietNs >= 1000000000ull) wantMask = 0x07u;
+                    else if (!panelOff && parkQuietNs >= 1500000000ull) wantMask = 0x7fu;
+                    else wantMask = curRecMask;
+                }
+                if (wantMask != curRecMask) {
+                    sched_perfcontrol_update_recommended_cores(wantMask);
+                    curRecMask = wantMask;
+                    ++recChanges;
+                }
+            }
+            native_cpufreq_sched_ext[0] = rec.vote_mhz[0];
+            native_cpufreq_sched_ext[1] = rec.vote_mhz[1];
+            native_cpufreq_sched_ext[2] = rec.vote_mhz[2];
+            native_cpufreq_sched_ext[3] = gL3.votedKHz / 1000;
+            native_cpufreq_sched_ext[4] = gL3Levels.count ? (gL3Levels.khz[gL3Levels.count - 1] / 1000) : 0u;
+            native_cpufreq_sched_ext[5] = gMemBcm.tier;
+            native_cpufreq_sched_ext[6] = curRecMask;
+            native_cpufreq_sched_ext[7] = recChanges;
+        }
         fastPoll = framing || boost || busy[1] >= 350 || busy[2] >= 350;
         if (gMemBcm.ready) {
             reclaimMemBcmInFlight();

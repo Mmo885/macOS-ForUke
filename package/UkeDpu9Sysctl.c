@@ -15,6 +15,7 @@ extern volatile int32_t native_dpu9_ubwc_mode;
 extern volatile int32_t native_dpu9_stats[16];
 extern volatile uint32_t native_dpu9_ubwc_diag[10];
 extern volatile int32_t native_gpu_dcvs_ext[8];
+extern volatile uint32_t native_cpufreq_sched_ext[8];
 extern bool native_dpu_ubwc_ready(void);
 
 static int uke_dpu_ubwc_scanout_sysctl SYSCTL_HANDLER_ARGS {
@@ -85,5 +86,23 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_gpu_dcvs,
             CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             NULL, 0, uke_gpu_dcvs_sysctl, "A",
             "SM7675 Adreno 732 GPU DCVS & scheduler live diagnostics");
+
+static int uke_cpu_sched_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    char buf[256];
+    const int n = snprintf(buf, sizeof(buf),
+        "d0=%uMHz d1=%uMHz d2=%uMHz l3=%u/%uMHz mem_tier=%u rec_mask=0x%02x rec_chg=%u",
+        native_cpufreq_sched_ext[0], native_cpufreq_sched_ext[1], native_cpufreq_sched_ext[2],
+        native_cpufreq_sched_ext[3], native_cpufreq_sched_ext[4],
+        native_cpufreq_sched_ext[5], native_cpufreq_sched_ext[6], native_cpufreq_sched_ext[7]);
+    if (n <= 0) return ENOTSUP;
+    const size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+    return SYSCTL_OUT(req, buf, len + 1);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpu_sched,
+            CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, uke_cpu_sched_sysctl, "A",
+            "SM7675 big.LITTLE AMP scheduler, dynamic L3 and memory BCM live diagnostics");
 
 void uke_dpu9_sysctl_anchor(void) {}

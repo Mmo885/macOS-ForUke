@@ -578,6 +578,13 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     if (liveFmt) st->defaultBgraFmt = liveFmt;
     if (livePat) st->defaultBgraPat = livePat;
 
+    // Ensure LM border colors start pure black so first-frame UBWC/pipe transitions never flash white.
+    for (unsigned s = 0; s < topo.mixers && s < 2u; ++s) {
+        const uint32_t lm = sm8550_dpu9::lmBase(s);
+        st->io.wrMdp(st->io.cookie, lm + sm8550_dpu9::kLmBorderColor0, 0u);
+        st->io.wrMdp(st->io.cookie, lm + sm8550_dpu9::kLmBorderColor1, 0u);
+    }
+
     // Record counters on every start/present/latch so BootLog always reflects live state.
     st->started = true;
     st->blanked = false;
