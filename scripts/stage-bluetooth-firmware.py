@@ -21,7 +21,7 @@ p.add_argument('--fetch', action='store_true',
 a = p.parse_args()
 
 manifest = json.loads((root / 'firmware/bluetooth/manifest.json').read_text())
-prefix = re.search(r'^#define SHENG_BT_FIRMWARE_PREFIX "([^"]+)"$',
+prefix = re.search(r'^#define (?:UKE|SHENG)_BT_FIRMWARE_PREFIX "([^"]+)"$',
                    (root / 'package/BluetoothFirmware.h').read_text(), re.M).group(1)
 staged = {}
 for name, expected in manifest['files'].items():
