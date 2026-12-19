@@ -297,12 +297,30 @@ class NativeHidInput : public IOHIDDevice {
 #endif
     }
     uint32_t lastSeq=0;
+    uint32_t touchRotationReq=0;
+    uint32_t touchRotationActive=0;
     // Fingers sent as down in the previous report; a vanished identifier gets one explicit tip-up report.
     int prevIds[TOUCH_FINGERS]={-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
     int prevX[TOUCH_FINGERS]={},prevY[TOUCH_FINGERS]={};
     static unsigned transformCoordinate(int value,int maximum) {
         if(value<0)value=0;if(value>=maximum)value=maximum-1;
         return (unsigned)((long long)value*32767/(maximum-1));
+    }
+    static uint32_t sanitizeRotation(uint32_t deg) {
+        const uint32_t base=deg&0xfffu;
+        const uint32_t clean=(base==90u || base==180u || base==270u) ? base : 0u;
+        return clean | (deg&0x3000u);
+    }
+    static void rotateNorm(uint32_t deg,unsigned *x,unsigned *y) {
+        const unsigned ox=*x,oy=*y;
+        switch(deg&0xfffu) {
+        case 90u:  *x=oy;        *y=ox;        break;
+        case 180u: *x=32767u-ox; *y=32767u-oy; break;
+        case 270u: *x=32767u-oy; *y=32767u-ox; break;
+        default:   break;
+        }
+        if(deg&0x1000u)*x=32767u-*x;
+        if(deg&0x2000u)*y=32767u-*y;
     }
     // One finger set to the event driver. The touch thread (kits/sheng/TouchProbe.cpp) calls touchNotify after it publishes a frame; there is no timer
     // watching the seqlock any more (it woke the work loop every 8 ms for nothing).
@@ -327,6 +345,9 @@ class NativeHidInput : public IOHIDDevice {
         __asm__ volatile("dmb ish":::"memory");
         if(native_touch_seq!=before)return;      // torn read: retry on the next tick
         self->lastSeq=before;
+        if(count==0) {
+            self->touchRotationActive=__atomic_load_n(&self->touchRotationReq,__ATOMIC_RELAXED);
+        }
         if(self->touchMouseMode) {
             if(count>=3) {
                 if(!self->threeFingerLatched) {
@@ -346,6 +367,7 @@ class NativeHidInput : public IOHIDDevice {
             unsigned char mrep[6]={3,0,0,0,0,0};
             if(count>0) {
                 unsigned x=transformCoordinate(xs[0],30480),y=transformCoordinate(ys[0],20320);
+                rotateNorm(self->touchRotationActive,&x,&y);
                 self->lastMouseX=x;self->lastMouseY=y;self->mouseDown=true;
                 mrep[1]=(count>=2)?0x02:0x01;
                 mrep[2]=(unsigned char)x;mrep[3]=(unsigned char)(x>>8);
@@ -371,6 +393,7 @@ class NativeHidInput : public IOHIDDevice {
         int nextIds[TOUCH_FINGERS],nextX[TOUCH_FINGERS],nextY[TOUCH_FINGERS];
         for(unsigned i=0;i<count && slot<TOUCH_FINGERS;++i,++slot) {
             unsigned x=transformCoordinate(xs[i],30480),y=transformCoordinate(ys[i],20320);
+            rotateNorm(self->touchRotationActive,&x,&y);
             unsigned char *f=report+1+slot*6;
             f[0]=3;f[1]=(unsigned char)(ids[i]&0xff);f[2]=(unsigned char)x;f[3]=(unsigned char)(x>>8);f[4]=(unsigned char)y;f[5]=(unsigned char)(y>>8);   // tip, valid
             nextIds[slot]=ids[i];nextX[slot]=(int)x;nextY[slot]=(int)y;
@@ -478,6 +501,18 @@ class NativeHidInput : public IOHIDDevice {
 public:
     void setTouchOnly() {touchOnly=true;}
     void setButtonsOnly() {buttonsOnly=true;}
+    IOReturn setProperties(OSObject *properties) override {
+        if(OSDictionary *dict=OSDynamicCast(OSDictionary,properties)) {
+            if(OSNumber *rotNum=OSDynamicCast(OSNumber,dict->getObject("uke-touch-rotation"))) {
+                const uint32_t deg=sanitizeRotation(rotNum->unsigned32BitValue());
+                __atomic_store_n(&touchRotationReq,deg,__ATOMIC_RELAXED);
+                if(!mouseDown && prevIds[0]<0)touchRotationActive=deg;
+                setProperty("uke-touch-rotation",static_cast<uint64_t>(deg),32);
+                return kIOReturnSuccess;
+            }
+        }
+        return IOHIDDevice::setProperties(properties);
+    }
     IOWorkLoop *getWorkLoop() const override {return inputLoop;}
     OSString *newTransportString() const override {return OSString::withCString(touchOnly?"SPI":buttonsOnly?"SPMI":"Virtual");}
     OSString *newProductString() const override {return OSString::withCString(touchOnly?"Offline touch digitizer":buttonsOnly?"Uke built-in buttons":"Offline HID input probe");}
@@ -554,6 +589,12 @@ public:
             OSSafeReleaseNULL(timer);IOHIDDevice::stop(provider);return false;
         }
         if(touchOnly||touchEnabled) {
+            unsigned rotArg=0;
+            PE_parse_boot_argn("touch-rotation",&rotArg,sizeof(rotArg));
+            const uint32_t deg=sanitizeRotation(rotArg);
+            __atomic_store_n(&touchRotationReq,deg,__ATOMIC_RELAXED);
+            touchRotationActive=deg;
+            setProperty("uke-touch-rotation",static_cast<uint64_t>(deg),32);
             if(&native_touch_set_sink)native_touch_set_sink(&NativeHidInput::touchNotify,this);
         }
         if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);

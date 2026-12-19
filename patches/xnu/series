@@ -253,3 +253,15 @@ zzzzzzzzzz-sheng-sigp-reinit-assert.patch
 # uke-idle-timer-rearm: bound idle_proximate_timer_wfe under Gunyah vGIC and rearm the
 # virtual timer instead of asserting ipending==true (prevents silent panic on sleep resume).
 ../xnu-12377/uke-idle-timer-rearm.patch
+
+# macos-awdl-wifip2pd-unblock: remove /usr/libexec/wifip2pd from native_deny_exec so
+# real macOS 27 wifip2pd starts and drives awdl0 / AirDrop.
+../xnu-12377/macos-awdl-wifip2pd-unblock.patch
+
+# uke-shutdown-howto: publish reboot_kernel(howto) before kIOMessageSystemPagingOff so
+# UkeSleep's shutdown watchdog distinguishes RB_HALT (PSCI SYSTEM_OFF) vs reboot (SYSTEM_RESET).
+../xnu-12377/uke-shutdown-howto.patch
+
+# uke-vm-align-16k: opt-in (boot-arg vm-align-16k=1) 16 KB virtual-address alignment for
+# >=16 KB non-fixed userland VM_FLAGS_ANYWHERE mappings on 4 KB hardware-page ARM64.
+../xnu-12377/uke-vm-align-16k.patch

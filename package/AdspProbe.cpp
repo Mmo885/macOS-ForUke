@@ -2,6 +2,7 @@
 // ADSP transport from UniXNU-sheng 6bc0ce1e, with the uke Cliffs PAS layout.
 // adsp=1 surveys the firmware handoff; adsp=2 starts the stock DSP image.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOService.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -21,6 +22,7 @@ extern "C" {
 #include "ShengAdsp.h"
 #include "UkeWpssMemory.h"
 void sheng_qrtr_start(void);
+void uke_sensor_rpc_start(void);
 int sheng_fw_open(const char *path, void **handle, uint64_t *size);
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void sheng_fw_close(void *handle);
@@ -32,6 +34,8 @@ void sheng_fw_close(void *handle);
 // up (bit per client) | version agreed << 14 | link broken << 15, [12] channel opens nobody serves, [13] last SCM x0, [14] its x1,
 // [15] votes: lcx index | lmx index << 8 | RSC done interrupts << 16
 extern "C" {volatile int32_t native_adsp_stats[16]; char native_adsp_text[96];}
+extern "C" {extern volatile int32_t native_qrtr_stats[16]; extern char native_qrtr_text[96];}
+extern "C" {extern volatile int32_t native_ssc_stats[8]; extern char native_ssc_text[160];}
 
 namespace {
 enum Stage {
@@ -371,6 +375,36 @@ void serviceGlink() {
     if (gGlink.unknown_opens && strncmp(native_adsp_text, "crash: ", 7)) note("open: ", gGlink.unknown_names);
     if (gGlink.version_agreed && native_adsp_stats[0] >= StReady && native_adsp_stats[0] < StGlink) stage(StGlink);
     if (up && native_adsp_stats[0] == StGlink) stage(StChannel);
+    {
+        static int32_t sLastQrtrSvc = -1;
+        static uint32_t sLastUnknown = 0xffffffffu;
+        static uint32_t sLastUp = 0xffffffffu;
+        static int32_t sLastSscSt = -1, sLastSscSmp = -1, sLastOriSeq = -1;
+        const int32_t qrtrSvc = native_qrtr_stats[9];
+        const int32_t sscSt = native_ssc_stats[0], sscSmp = native_ssc_stats[2], oriSeq = native_ssc_stats[4];
+        if (qrtrSvc != sLastQrtrSvc || gGlink.unknown_opens != sLastUnknown || up != sLastUp ||
+            sscSt != sLastSscSt || oriSeq != sLastOriSeq || (sscSmp > 0 && (sLastSscSmp <= 0 || sscSmp - sLastSscSmp >= 10))) {
+            if (IOService *res = IOService::getResourceService()) {
+                sLastQrtrSvc = qrtrSvc;
+                sLastUnknown = gGlink.unknown_opens;
+                sLastUp = up;
+                sLastSscSt = sscSt;
+                sLastSscSmp = sscSmp;
+                sLastOriSeq = oriSeq;
+                char qbuf[160];
+                snprintf(qbuf, sizeof(qbuf), "st=%d rx=%d tx=%d loc=%d/%d node=%d svc=%d up=0x%x unk=%u",
+                         native_qrtr_stats[0], native_qrtr_stats[1], native_qrtr_stats[4],
+                         native_qrtr_stats[6], native_qrtr_stats[7], native_qrtr_stats[8],
+                         qrtrSvc, up, gGlink.unknown_opens);
+                res->setProperty("UkeQrtrStats", qbuf);
+                res->setProperty("UkeQrtrServices", native_qrtr_text);
+                res->setProperty("UkeAdspUnknownGlink", gGlink.unknown_names);
+                res->setProperty("UkeSscDiag", native_ssc_text);
+                res->setProperty("UkeOrientState", (unsigned long long)(uint32_t)native_ssc_stats[3], 32);
+                res->setProperty("UkeOrientSeq", (unsigned long long)(uint32_t)oriSeq, 32);
+            }
+        }
+    }
 }
 void service(uint32_t bits) {
     if (bits & (kEvSmp2p | kEvGlink)) serviceSmp2p();
@@ -703,7 +737,10 @@ extern "C" void sheng_adsp_probe(void) {
     unsigned mode = 0;
     if (!PE_parse_boot_argn("adsp", &mode, sizeof mode) || !mode || mode > 2 || native_adsp_stats[0]) return;
     gClientLock = IOLockAlloc();
-    if (gClientLock && mode == 2) sheng_qrtr_start();
+    if (gClientLock && mode == 2) {
+        sheng_qrtr_start();
+        uke_sensor_rpc_start();
+    }
     thread_t thread = nullptr;
     if (!gClientLock || kernel_thread_start(adspThread, nullptr, &thread) != KERN_SUCCESS) {fail(StMapped, -7); return;}
     thread_deallocate(thread);

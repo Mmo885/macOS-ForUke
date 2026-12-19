@@ -131,9 +131,9 @@ static const char *configureUfsSmmu(const UfsSmmuPlan &p, uint16_t stream, Read 
 //   l1[1] = 0 (no DRAM below 0x80000000 on SM8550)
 //   l1[2..63] = (g << 30) | kUfsSmmuBlockWbIs (2 GiB..64 GiB 1:1 WB-IS blocks, covering all low & high DRAM).
 // Leaves CBAR=0x10000 untouched (same as proven Wi-Fi WB-IS setup) and sets MAIR0=0xff + SH=InnerShareable.
-static constexpr uint32_t kUfsSmmuTcr36 = 28U | (1U << 23);                        // T0SZ=28 (36-bit), EPD1=1, 4K granule, NC walks
+static constexpr uint32_t kUfsSmmuTcr36 = (2U << 30) | 0x2000U | 28U | (1U << 23); // TG1=4K, SH0=OS, T0SZ=28 (36-bit), EPD1=1, 4K granule, NC walks
 static constexpr uint32_t kUfsSmmuMairWb = 0xffU;                                  // AttrIndx 0: Normal Inner/Outer WB-RWA
-static constexpr uint32_t kUfsSmmuSctlrOn = 1U | (1U << 5) | (1U << 6);            // M | CFRE | CFIE
+static constexpr uint32_t kUfsSmmuSctlrOn = 0x67U;                                 // M | TRE | AFE | CFRE | CFIE (matches ArmSmmu4K on SM7675)
 static constexpr uint32_t kUfsSmmuFaults = 0xc00001feU;
 static constexpr uint64_t kUfsSmmuBlockWbIs = (1ULL << 11) | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 1ULL; // nG|AF|SH=IS|AP=RW|Block
 
@@ -147,7 +147,7 @@ static inline bool ufsSmmuSupports36BitStage1(uint32_t idr0, uint32_t idr2, uint
   if (ias < 36 || oas < 36 || ubs < 36) return false;
   if (tcr2Out) {
     const uint32_t paSize = oasCode < 5U ? oasCode : 5U;
-    *tcr2Out = paSize | (7U << 15); // PASIZE=OAS, SEP=7 (upstream zero-extend)
+    *tcr2Out = paSize | (1U << 4) | (7U << 15); // PASIZE=OAS, AS=1 (16-bit ASID), SEP=7 (matches ArmSmmu4K)
   }
   return true;
 }

@@ -103,7 +103,6 @@ bool windowInit() {
     if (&native_ufs_extra_va == nullptr || &native_ufs_extra_iova == nullptr ||
         &native_ufs_extra_bytes == nullptr || &native_ufs_extra_uncached == nullptr ||
         !native_ufs_extra_va || !native_ufs_extra_iova || !native_ufs_extra_bytes ||
-        !native_ufs_extra_uncached ||
         uint64_t(native_ufs_extra_iova) + native_ufs_extra_bytes > (1ULL << 32)) return false;
 
     gArena.blocks = static_cast<Arena::Block *>(IOMalloc(kDmaBlocks * sizeof(Arena::Block)));
@@ -113,7 +112,8 @@ bool windowInit() {
     gArena.bytes = native_ufs_extra_bytes;
     gArena.blocks[0] = {0, native_ufs_extra_bytes, false};
     gArena.count = 1;
-    printf("UKE WIFI AHB: uncached DMA window iova=%08llx bytes=%lu\n",
+    printf("UKE WIFI AHB: %s DMA window iova=%08llx bytes=%lu\n",
+           native_ufs_extra_uncached ? "uncached-wc" : "cached-coherent",
            (unsigned long long)gArena.iova, (unsigned long)gArena.bytes);
     return true;
 }
@@ -677,6 +677,7 @@ void controlSelfTestStep(void) {
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiNet.cpp");
 extern "C" void sheng_wifi_net_start(const uint8_t mac[6]);
+extern "C" void sheng_wifi_awdl_start(const uint8_t mac[6]) __attribute__((weak_import));
 
 extern "C" void native_wifi_logf(int level, const char *fmt, ...) {
     static unsigned logCount;
@@ -718,6 +719,7 @@ void networkStartStep(void) {
         if (registered) {printf("UKE WIFI NET: classes not registered: %d\n", (int)registered); state = 2; return;}
     }
     sheng_wifi_net_start(status.mac);
+    if (sheng_wifi_awdl_start) sheng_wifi_awdl_start(status.mac);
     printf("UKE WIFI NET: en0 started with %02x:%02x:%02x:%02x:%02x:%02x (eth=%u)\n",
            status.mac[0], status.mac[1], status.mac[2], status.mac[3], status.mac[4], status.mac[5], ethEnabled);
     state = 1;

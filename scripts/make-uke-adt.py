@@ -156,6 +156,10 @@ def main():
         ('compatible', b'xiaomi,uke\0qcom,sm7675\0'),
         ('#address-cells', struct.pack('<I', 2)),
         ('#size-cells', struct.pack('<I', 2)),
+        *([('serial-number', os.environ['UKE_SERIAL_NUMBER'].encode() + b'\0')]
+          if os.environ.get('UKE_SERIAL_NUMBER') else []),
+        *([('mlb-serial-number', os.environ['UKE_MLB_SERIAL_NUMBER'].encode() + b'\0')]
+          if os.environ.get('UKE_MLB_SERIAL_NUMBER') else []),
     ], [
         node('chosen', [('random-seed', os.urandom(64)),
                         # Without these XNU never publishes IOPlatformUUID and gethostuuid() blocks forever
@@ -215,7 +219,12 @@ def main():
         # what the 4.75 GiB DarwinBoot window computes: 0x130000000/65536+1024.
         node('defaults', [('sleep-disabled', struct.pack('<I', 1)),
                           ('kern.maxvnodes', struct.pack('<I', 0x13400))]),
-        node('options', []),
+        node('options', [
+            *([('4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:ROM', bytes.fromhex(os.environ['UKE_ROM_HEX']))]
+              if os.environ.get('UKE_ROM_HEX') else []),
+            *([('4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:MLB', os.environ['UKE_MLB_SERIAL_NUMBER'].encode())]
+              if os.environ.get('UKE_MLB_SERIAL_NUMBER') else []),
+        ]),
         # XNU's embedded panic log: pe_init.c maps pram.reg and records the
         # panic header/text there. The memory map keeps it out of DarwinBoot's
         # owned window and the menu reads it before XNU clears it.

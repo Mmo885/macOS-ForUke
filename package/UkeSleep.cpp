@@ -30,16 +30,20 @@ extern "C" void uke_wifi_sleep_resume(void);
 extern "C" void uke_wifi_wpss_resume(void);
 extern "C" void uke_wifi_net_sleep(void);
 extern "C" void uke_wifi_net_resume(void);
+extern "C" volatile int uke_shutdown_howto __attribute__((weak_import));
 
 namespace {
-bool gStarted, gRegistered, gPsciStarted;
+bool gStarted, gRegistered, gPsciStarted, gHaltEntered, gShutdownFallbackArmed;
 bool gPowerWake, gLidWake, gSleepActive, gPowerSleepRequested, gPowerCancelWake;
-bool gPsciHasOff, gPsciHasReset;
+bool gPsciHasOff, gPsciHasReset, gPsciHasReset2_32, gPsciHasReset2_64;
+unsigned int gShutdownFallbackType;
 uint32_t gWakeIntid;
 constexpr uint32_t kLidPollMs = 200;
 constexpr uint32_t kPsciFeatures = 0x8400000au;
 constexpr uint32_t kPsciSystemOff = 0x84000008u;
 constexpr uint32_t kPsciSystemReset = 0x84000009u;
+constexpr uint32_t kPsciSystemReset2_32 = 0x84000012u;
+constexpr uint32_t kPsciSystemReset2_64 = 0xc4000012u;
 
 uint64_t psciSmc(uint64_t fid, uint64_t a1) {
     register uint64_t x0 __asm__("x0") = fid;
@@ -57,24 +61,60 @@ uint64_t psciSmc(uint64_t fid, uint64_t a1) {
 int ukeHaltRestart(unsigned int type) {
     if (type == kPEHaltCPU || type == kPEUPSDelayHaltCPU) {
         if (!gPsciHasOff) return -1;
+        if (__atomic_exchange_n(&gHaltEntered, true, __ATOMIC_ACQ_REL)) {
+            for (;;) __asm__ volatile("wfe" ::: "memory");
+        }
         printf("UKE POWER: halt via PSCI SYSTEM_OFF\n");
-        psciSmc(kPsciSystemOff, 0);
+        __asm__ volatile("msr daifset, #0xf\n\tdsb sy\n\tisb" ::: "memory");
+        const int32_t rc = static_cast<int32_t>(psciSmc(kPsciSystemOff, 0));
+        printf("UKE POWER: PSCI SYSTEM_OFF returned %d\n", rc);
         for (;;) __asm__ volatile("wfe" ::: "memory");
     }
     if (type == kPERestartCPU) {
-        if (!gPsciHasReset) return -1;
+        if (!gPsciHasReset && !gPsciHasReset2_32 && !gPsciHasReset2_64) return -1;
+        if (__atomic_exchange_n(&gHaltEntered, true, __ATOMIC_ACQ_REL)) {
+            for (;;) __asm__ volatile("wfe" ::: "memory");
+        }
         printf("UKE POWER: restart via PSCI SYSTEM_RESET\n");
-        psciSmc(kPsciSystemReset, 0);
+        __asm__ volatile("msr daifset, #0xf\n\tdsb sy\n\tisb" ::: "memory");
+        int32_t rc = -1;
+        if (gPsciHasReset) {
+            rc = static_cast<int32_t>(psciSmc(kPsciSystemReset, 0));
+            printf("UKE POWER: PSCI SYSTEM_RESET returned %d\n", rc);
+        }
+        if (gPsciHasReset2_32) {
+            rc = static_cast<int32_t>(psciSmc(kPsciSystemReset2_32, 0));
+            printf("UKE POWER: PSCI SYSTEM_RESET2_32 returned %d\n", rc);
+        }
+        if (gPsciHasReset2_64) {
+            rc = static_cast<int32_t>(psciSmc(kPsciSystemReset2_64, 0));
+            printf("UKE POWER: PSCI SYSTEM_RESET2_64 returned %d\n", rc);
+        }
         for (;;) __asm__ volatile("wfe" ::: "memory");
     }
     return -1;
+}
+
+void shutdownFallbackThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "uke shutdown watchdog");
+    for (unsigned elapsed = 0; elapsed < 10000; elapsed += 250) {
+        IOSleep(250);
+        if (__atomic_load_n(&gHaltEntered, __ATOMIC_ACQUIRE)) return;
+    }
+    if (!__atomic_load_n(&gHaltEntered, __ATOMIC_ACQUIRE)) {
+        const unsigned int type = __atomic_load_n(&gShutdownFallbackType, __ATOMIC_ACQUIRE);
+        printf("UKE POWER: reboot(2) stalled >10s after PagingOff, forcing PSCI haltRestart(%u)\n", type);
+        ukeHaltRestart(type);
+    }
 }
 
 void registerPsciHaltRestart() {
     if (__atomic_exchange_n(&gPsciStarted, true, __ATOMIC_ACQ_REL)) return;
     gPsciHasOff = static_cast<int32_t>(psciSmc(kPsciFeatures, kPsciSystemOff)) >= 0;
     gPsciHasReset = static_cast<int32_t>(psciSmc(kPsciFeatures, kPsciSystemReset)) >= 0;
-    if (!gPsciHasOff && !gPsciHasReset) {
+    gPsciHasReset2_32 = static_cast<int32_t>(psciSmc(kPsciFeatures, kPsciSystemReset2_32)) >= 0;
+    gPsciHasReset2_64 = static_cast<int32_t>(psciSmc(kPsciFeatures, kPsciSystemReset2_64)) >= 0;
+    if (!gPsciHasOff && !gPsciHasReset && !gPsciHasReset2_32 && !gPsciHasReset2_64) {
         IOLog("UKE POWER: PSCI off/reset unavailable\n");
         return;
     }
@@ -82,8 +122,9 @@ void registerPsciHaltRestart() {
     const bool owned = __atomic_compare_exchange_n(
         &PE_halt_restart, &expected, ukeHaltRestart, false,
         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-    IOLog("UKE POWER: PE_halt_restart %s (off=%u reset=%u)\n",
-          owned ? "registered" : "already owned", gPsciHasOff, gPsciHasReset);
+    IOLog("UKE POWER: PE_halt_restart %s (off=%u reset=%u reset2=%u/%u)\n",
+          owned ? "registered" : "already owned", gPsciHasOff, gPsciHasReset,
+          gPsciHasReset2_32, gPsciHasReset2_64);
 }
 
 // These three ArmCpu callbacks execute without normal driver scheduling.
@@ -121,6 +162,25 @@ static_assert(sizeof(kBoard) == ARMCPU_SLEEP_BOARD_SIZE);
 static_assert(sizeof(armcpu_sleep_stats) == ARMCPU_SLEEP_STATS_SIZE);
 
 IOReturn capabilityChange(void *, void *, UInt32 message, IOService *, void *messageArgument, vm_size_t) {
+    if (message == kIOMessageSystemPagingOff ||
+        message == kIOMessageSystemWillPowerOff ||
+        message == kIOMessageSystemWillRestart) {
+        if (message == kIOMessageSystemWillPowerOff) {
+            __atomic_store_n(&gShutdownFallbackType, kPEHaltCPU, __ATOMIC_RELEASE);
+        } else if (message == kIOMessageSystemWillRestart) {
+            __atomic_store_n(&gShutdownFallbackType, kPERestartCPU, __ATOMIC_RELEASE);
+        } else if (!__atomic_load_n(&gShutdownFallbackArmed, __ATOMIC_ACQUIRE)) {
+            // RB_HALT == 0x08 in <sys/reboot.h>
+            const bool isHalt = (&uke_shutdown_howto != nullptr) && ((uke_shutdown_howto & 0x8) != 0);
+            __atomic_store_n(&gShutdownFallbackType, isHalt ? kPEHaltCPU : kPERestartCPU, __ATOMIC_RELEASE);
+        }
+        if (!__atomic_exchange_n(&gShutdownFallbackArmed, true, __ATOMIC_ACQ_REL)) {
+            thread_t t;
+            if (kernel_thread_start(shutdownFallbackThread, nullptr, &t) == KERN_SUCCESS)
+                thread_deallocate(t);
+        }
+        return kIOReturnSuccess;
+    }
     if (message != kIOMessageSystemCapabilityChange || !messageArgument) return kIOReturnSuccess;
     auto *p = static_cast<IOPMSystemCapabilityChangeParameters *>(messageArgument);
     const bool fromCpu = (p->fromCapabilities & kIOPMSystemCapabilityCPU) != 0;

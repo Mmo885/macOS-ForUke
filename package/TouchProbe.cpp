@@ -623,18 +623,31 @@ static void touchThread(void *, wait_result_t) {
         if (r) {fail(8, r); break;}
         s->fwParts = fw.count; s->fwCasc = static_cast<unsigned>(fw.cascade_2nd_header);
         s->fwIlm = fw.part[0].size; s->fwDlm = fw.part[1].size; s->fwSize = static_cast<unsigned>(native_touch_firmware_size);
-        mark(*s, 9);
-        s->chip.reset_retries = 60;   // vendor: 10 polls of 10 ms; longer here to tell "slow" from "never"
-        r = nvt_download_firmware(&s->chip, &fw);
-        if (r) {fail(9, r); rows(*s); break;}
-        IOLog("UKE TCH: firmware downloaded crc ok\n");
-        mark(*s, 10);
         struct nvt_fw_info info;
-        r = nvt_start_scanning(&s->chip, &info);
-        s->vals[18] = info.fw_ver;
-        s->vals[19] = info.pid;
-        s->vals[20] = info.x_num;
-        s->vals[21] = info.y_num;
+        for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+            mark(*s, 9);
+            s->chip.reset_retries = 60;   // vendor: 10 polls of 10 ms; longer here to tell "slow" from "never"
+            r = nvt_download_firmware(&s->chip, &fw);
+            if (r) {fail(9, r); rows(*s); break;}
+            IOLog("UKE TCH: firmware downloaded crc ok (try %u/3)\n", attempt);
+            mark(*s, 10);
+            r = nvt_start_scanning(&s->chip, &info);
+            s->vals[18] = info.fw_ver;
+            s->vals[19] = info.pid;
+            s->vals[20] = info.x_num;
+            s->vals[21] = info.y_num;
+            if (!r || r == NVT_ERR_FW) break;
+            if (r == NVT_ERR_TIMEOUT && attempt < 3) {
+                IOLog("UKE TCH: step 10 timeout (try %u/3), retrying fw download\n", attempt);
+                IOSleep(100);
+                continue;
+            }
+            if (r == NVT_ERR_TIMEOUT) {
+                IOLog("UKE TCH: step 10 custom cmd timeout after 3 tries, continuing scan loop\n");
+                r = 0;
+            }
+            break;
+        }
         if (r && r != NVT_ERR_FW) {fail(10, r); rows(*s); break;}
         IOLog("UKE TCH: scanning v%02x pid%04x %ux%u\n", s->vals[18], s->vals[19], s->vals[20], s->vals[21]);
         native_touch_stage_done = 4;

@@ -712,7 +712,8 @@ if hid_abi_path.is_file():
                 _ka = _ilu.module_from_spec(_spec)
                 _spec.loader.exec_module(_ka)
                 _info = _ka.generate(kb_dev, auth_c)
-                print(f'KeyboardAuth(QTEE/devauth): staged {_info["bytes"]} B (mdt {_info["mdt_bytes"]} B, sha256 {_info["sha256"][:16]})')
+                auth_c.write_text(auth_c.read_text().replace('__DATA_CONST,__const', '__UNIXNU_RO,__firmware'))
+                print(f'KeyboardAuth(QTEE/devauth): staged {_info["bytes"]} B into __UNIXNU_RO,__firmware (mdt {_info["mdt_bytes"]} B, sha256 {_info["sha256"][:16]})')
             else:
                 auth_c.write_text('#include <stdint.h>\nconst uint32_t uke_devauth_mdt_size = 0;\nconst uint32_t uke_devauth_image_size = 0;\nconst uint8_t uke_devauth_image[1] __attribute__((section("__DATA_CONST,__const"))) = {0};\n')
             compile_c(auth_c, HID_OUT / 'UkeKeyboardAuthFirmware.o')
@@ -758,9 +759,14 @@ if (KITS / 'AdspProbe.cpp').is_file() and (remoteproc / 'Sm7675RemoteProc.cpp').
         BATT_OUT / 'Sm7675RemoteProc.o', BATT_OUT / 'Sm7675Scm.o',
         BATT_OUT / 'AdspProbe.o', BATT_OUT / 'BatteryProbe.o', battery_late,
     ]
-    for stem in ('ShengGpr', 'ShengAudioReach', 'ShengBattmgr', 'ShengChargeAuth', 'ShengQrtr'):
+    for stem in ('ShengGpr', 'ShengAudioReach', 'ShengBattmgr', 'ShengChargeAuth', 'ShengQrtr',
+                 'SensorsPb', 'SensorsSsc', 'SensorsFixed', 'SensorsOrient', 'ShengSsc',
+                 'SensorsPack', 'SensorsArena', 'SensorsRpc'):
         compile_c(KITS / (stem + '.c'), BATT_OUT / (stem + '.o'), rp_inc)
         extra_objects.append(BATT_OUT / (stem + '.o'))
+    if (KITS / 'UkeSensorRpc.cpp').is_file():
+        compile_cpp(KITS / 'UkeSensorRpc.cpp', BATT_OUT / 'UkeSensorRpc.o', rp_inc)
+        extra_objects.append(BATT_OUT / 'UkeSensorRpc.o')
     if (KITS / 'UkeAudioProbe.cpp').is_file():
         compile_cpp(KITS / 'UkeAudioProbe.cpp', BATT_OUT / 'UkeAudioProbe.o', ('-Oz', *rp_inc))
         extra_objects.append(BATT_OUT / 'UkeAudioProbe.o')
@@ -794,6 +800,9 @@ if (KITS / 'WifiProbe.cpp').is_file() and (qmi_module / 'tools/stage-wcn6750-qmi
          '--globalize-symbol=__GLOBAL__sub_I_WifiNet.cpp',
          WIFI_OUT / 'WifiNet.o', wifi_net_late])
     extra_objects += [WIFI_OUT / 'WifiAth11k.o', WIFI_OUT / 'WifiProbe.o', wifi_net_late]
+    if (KITS / 'WifiAwdl.cpp').is_file():
+        compile_cpp(KITS / 'WifiAwdl.cpp', WIFI_OUT / 'WifiAwdl.o', wifi_inc)
+        extra_objects.append(WIFI_OUT / 'WifiAwdl.o')
     for stem in ('WifiQrtr', 'WifiQmiSupport'):
         compile_c(KITS / (stem + '.c'), WIFI_OUT / (stem + '.o'), wifi_inc, record='bsd/DEVELOPMENT/kern_exec.o.json')
         extra_objects.append(WIFI_OUT / (stem + '.o'))
@@ -859,6 +868,28 @@ if (KITS / 'ButtonProbe.cpp').is_file():
     extra_objects.append(BTN_OUT / 'ButtonProbe.o')
     print('Buttons(SPMI/PDC): compiled ButtonProbe')
 
+# SM7675 DPU 9.x UBWC 4.0 direct-scanout backend + hw.unixnu_dpu_ubwc_scanout sysctl.
+if (KITS / 'UkeDpu9Backend.cpp').is_file():
+    DPU9_OUT = OUT / 'dpu9'
+    DPU9_OUT.mkdir(exist_ok=True)
+    dpu9_inc = KITS.resolve().parent / 'kits/Sm8550Dpu9'
+    compile_cpp(KITS / 'UkeDpu9Backend.cpp', DPU9_OUT / 'UkeDpu9Backend.o',
+                ('-Oz', '-I', str(KITS), '-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(dpu9_inc)))
+    extra_objects.append(DPU9_OUT / 'UkeDpu9Backend.o')
+    if (KITS / 'UkeDpu9Sysctl.c').is_file():
+        bsd_rec = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_sysctl.o.json').read_text().rstrip().rstrip(','))
+        bsd_cmd = [bsd_rec['arguments'][0], '-xc', str(KITS / 'UkeDpu9Sysctl.c'), '-o', str(DPU9_OUT / 'UkeDpu9Sysctl.o')]
+        skip = False
+        for a in bsd_rec['arguments'][1:]:
+            if skip: skip = False; continue
+            if a in ('-o', '-MF', '-MT', '-MQ', '-c') and a != '-c': skip = True; continue
+            if a == '-c': bsd_cmd.append(a); continue
+            if a.endswith('.c') or a.endswith('.o') or a == '-MD' or a == '-MMD' or a == '-MP' or a.startswith('-Werror'): continue
+            bsd_cmd.append(a)
+        run(bsd_cmd, cwd=bsd_rec['directory'])
+        extra_objects.append(DPU9_OUT / 'UkeDpu9Sysctl.o')
+    print('DPU9(UkeDpu9Backend): compiled SM7675 DPU 9.x UBWC 4.0 backend + sysctl')
+
 # Platform sleep & lid wake coordinator (UkeSleep.cpp -> ArmCpuSleep.h + ButtonProbe + KeyboardProbe + Backlight).
 if (KITS / 'UkeSleep.cpp').is_file():
     SLEEP_OUT = OUT / 'sleep'
@@ -869,6 +900,23 @@ if (KITS / 'UkeSleep.cpp').is_file():
     compile_cpp(KITS / 'UkeSleep.cpp', SLEEP_OUT / 'UkeSleep.o', ('-Oz', '-I', str(KITS), '-I', str(armcpu_inc)))
     extra_objects.append(SLEEP_OUT / 'UkeSleep.o')
     print('Sleep(UkeSleep): compiled UkeSleep')
+
+# Opt-in Gunyah EL1 hypercall & RM RPC probe + late UkeGunyahService IOUserClient.
+if (KITS / 'UkeGunyahProbe.cpp').is_file():
+    GH_OUT = OUT / 'gunyah'
+    GH_OUT.mkdir(exist_ok=True)
+    compile_cpp(KITS / 'UkeGunyahProbe.cpp', GH_OUT / 'UkeGunyahProbe.o', ('-Oz', '-I', str(KITS)))
+    extra_objects.append(GH_OUT / 'UkeGunyahProbe.o')
+    if (KITS / 'UkeGunyahService.cpp').is_file():
+        compile_cpp(KITS / 'UkeGunyahService.cpp', GH_OUT / 'UkeGunyahService.o', ('-Oz', '-I', str(KITS)))
+        gh_late = GH_OUT / 'UkeGunyahService.late.o'
+        run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+             '--globalize-symbol=__GLOBAL__sub_I_UkeGunyahService.cpp',
+             GH_OUT / 'UkeGunyahService.o', gh_late])
+        extra_objects.append(gh_late)
+        print('Gunyah(UkeGunyahProbe): compiled UkeGunyahProbe + late UkeGunyahService')
+    else:
+        print('Gunyah(UkeGunyahProbe): compiled UkeGunyahProbe')
 
 # SM7675 TSENS v2 thermal sensor probe + AppleSMCSensorDispatcher (mTPL) thermal pressure level.
 if (KITS / 'ThermalProbe.cpp').is_file():

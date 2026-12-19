@@ -38,6 +38,17 @@ static inline uint64_t coverNowMs() {
     return ns / 1000000ULL;
 }
 
+static inline uint64_t trackpadFrameUs() {
+    static uint64_t cached = 0;
+    if (!cached) {
+        unsigned hz = 0;
+        PE_parse_boot_argn("vsync", &hz, sizeof(hz));
+        if (hz < 60u || hz > 240u) hz = 120u;
+        cached = 1000000ull / hz;
+    }
+    return cached;
+}
+
 static inline int8_t clampInt8(int32_t v) {
     if (v > 127) return 127;
     if (v < -127) return -127;
@@ -197,7 +208,7 @@ class UkeMagicTrackpad : public IOHIDDevice {
     IOBufferMemoryDescriptor *reportBuf = nullptr;
     OSData *pendingGetReport = nullptr;
     uint64_t startMs = 0;
-    uint64_t lastTsMs = 0;
+    uint64_t lastTsUs = 0;
     bool gateAdded = false;
     bool ready = false;
     bool stopping = false;
@@ -309,15 +320,16 @@ class UkeMagicTrackpad : public IOHIDDevice {
         }
 
         uint8_t rep[kMt2MaxReportBytes]{};
-        // Enforce strictly monotonic 8ms (125 Hz) timestamps so I2C FIFO bursts never
-        // produce dt=0ms (zero velocity) or dt=1ms (+22 reverse velocity spikes!).
-        const uint64_t nowRelMs = coverNowMs() - startMs;
+        // Enforce strictly monotonic display-vsync-aligned (e.g. 8333 us @ 120 Hz, 6944 us @ 144 Hz)
+        // timestamps so I2C FIFO bursts never produce velocity spikes or beat jitter.
+        const uint64_t frameUs = trackpadFrameUs();
+        const uint64_t nowRelUs = (coverNowMs() - startMs) * 1000ull;
         if (!anyWasActive) {
-            lastTsMs = (nowRelMs > lastTsMs + 8u) ? nowRelMs : (lastTsMs + 8u);
+            lastTsUs = (nowRelUs > lastTsUs + frameUs) ? nowRelUs : (lastTsUs + frameUs);
         } else {
-            lastTsMs += 8u;
+            lastTsUs += frameUs;
         }
-        uint64_t relMs = lastTsMs;
+        uint64_t relMs = lastTsUs / 1000ull;
         rep[0] = 0x02u;  // ReportID
         rep[1] = button;
         rep[7] = inputActive ? 0x03u : 0x02u;  // TouchActive
@@ -372,9 +384,9 @@ class UkeMagicTrackpad : public IOHIDDevice {
 
         if (!inputActive) {
             anyWasActive = false;
-            // Magic Trackpad 2 lift-off teardown sequence at 8ms cadence.
-            lastTsMs += 8u;
-            packMt2Timestamp(rep + 9, lastTsMs);
+            // Magic Trackpad 2 lift-off teardown sequence at display vsync cadence.
+            lastTsUs += frameUs;
+            packMt2Timestamp(rep + 9, lastTsUs / 1000ull);
             if (outCount > 0) {
                 for (unsigned k = 0; k < outCount; ++k) {
                     uint8_t *fp = rep + kMt2HeaderBytes + k * kMt2FingerBytes;
@@ -388,8 +400,8 @@ class UkeMagicTrackpad : public IOHIDDevice {
                 }
                 dispatchBytes(rep, totalLen);
             }
-            lastTsMs += 8u;
-            packMt2Timestamp(rep + 9, lastTsMs);
+            lastTsUs += frameUs;
+            packMt2Timestamp(rep + 9, lastTsUs / 1000ull);
             dispatchBytes(rep, kMt2HeaderBytes);
         } else {
             anyWasActive = true;

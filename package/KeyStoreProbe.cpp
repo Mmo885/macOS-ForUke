@@ -295,8 +295,51 @@ volatile uint32_t native_keystore_class_size;
 __attribute__((noinline)) void native_keystore_checkpoint(void) {
     __asm__ volatile("" ::: "memory");
 }
+class AppleDiagnosticDataAccessReadOnly : public IOService {
+    OSDeclareDefaultStructors(AppleDiagnosticDataAccessReadOnly)
+public:
+    bool start(IOService *provider) override {
+        if (!IOService::start(provider)) return false;
+        IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+        OSObject *source = chosen ? chosen->copyProperty("syscfg-v2-data") : nullptr;
+        OSData *data = OSDynamicCast(OSData, source);
+        static const uint8_t kFallbackSysCfg[24] = {
+            0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+            0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+            0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff
+        };
+        if (data) {
+            setProperty("AppleDiagnosticDataSysCfg", data);
+        } else if (OSData *fallback = OSData::withBytes(kFallbackSysCfg, sizeof(kFallbackSysCfg))) {
+            setProperty("AppleDiagnosticDataSysCfg", fallback);
+            fallback->release();
+        }
+        OSSafeReleaseNULL(source);
+        OSSafeReleaseNULL(chosen);
+        registerService();
+        return true;
+    }
+};
+OSDefineMetaClassAndStructors(AppleDiagnosticDataAccessReadOnly, IOService)
+
+static volatile uint32_t uke_syscfg_published = 0;
+static void uke_publish_syscfg_readonly(void) {
+    if (__atomic_exchange_n(&uke_syscfg_published, 1u, __ATOMIC_ACQ_REL)) return;
+    IOService *provider = IOService::getResourceService();
+    if (!provider) return;
+    auto *svc = new AppleDiagnosticDataAccessReadOnly;
+    if (!svc) return;
+    if (!svc->init() || !svc->attach(provider) || !svc->start(provider)) {
+        svc->detach(provider);
+        svc->release();
+        return;
+    }
+    IOLog("UKE SysCfg: published AppleDiagnosticDataAccessReadOnly\n");
+}
+
 void native_keystore_probe(void) {
     native_keyevents_probe();
+    uke_publish_syscfg_readonly();
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("offline-keystore", &enabled, sizeof(enabled)) || enabled != 1 ||
         native_keystore_stage) return;

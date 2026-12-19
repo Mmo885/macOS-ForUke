@@ -12,14 +12,13 @@ commit = "7edb88fbae296fb7c8ce2f64e115e116e566d51c"
 # e45fbe30 and rejected 7edb88fb; b275 failed because the device copy had no prepare() at all
 # (AttributeError: module 'source_headers' has no attribute 'prepare').
 
-# The SM7675 (cliffs) SoC layer, shared with future boards. Local until the
-# repository is published; the commit pin replaces the local override then.
+# The SM7675 (cliffs) SoC layer, shared with future boards.
+# Put any host-local path override in git-ignored local.toml (not here) for GitHub CI reproducibility.
 [[source]]
 name = "sm7675"
 kind = "soc"
 git = "https://github.com/Allenwdk/UniXNU-sm7675-common"
 commit = "e5c8d35c32381613e72d37b5dfdc3d65c923b39e"
-local = "../UniXNU-sm7675-common"
 
 # Board-pinned component variants: the A732 GPU fork and the overlay-present
 # display fork keep the uke bring-up pins, and the UFS and touch sources are
@@ -35,13 +34,12 @@ local = "drivers/Adreno740"
 [[source]]
 name = "GopFramebuffer"
 kind = "driver"
+# Board copy based on UniXNU/GopFramebuffer@f39d82b40cab5a77c9f54c78585e58a6b46dc28e with uke deltas:
+# dynamic boot FB IOVA/stride fallback, Display-P3 chromaticity, and swapSubmit/setBrightnessGated
+# backlight hooks (uke_backlight_set_brightness_fixed).
+local = "drivers/GopFramebuffer"
 git = "https://github.com/UniXNU/GopFramebuffer.git"
-# 96c18349 (upstream #13: snapshot pin, timed present, 3-stage pipeline) needs two pieces of the sheng
-# IOMobileFramebuffer ABI, both now ported from UniXNU-sheng@origin/main:
-#   22aa79e  IOMobileFramebufferLegacy::finfoSupportIOSharedQueue, slot 461, PAC 0xd3c1 (26C5035r)
-#   09c206b  queuedAfter(), walking OriginalLegacySwapRequest.next (kRequestNext)
-# scripts/build-macos27-legacy-display.py and legacy-display-26C5035r.json carry the same two changes.
-commit = "2bb3503f0d6206a14011abe5104448e82700f19d"
+commit = "f39d82b40cab5a77c9f54c78585e58a6b46dc28e"
 
 [[source]]
 name = "AdrenoMetal"

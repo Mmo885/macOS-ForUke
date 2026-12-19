@@ -104,6 +104,9 @@ static AppleCredentialManager *gMinimalAcmInstance = nullptr;
 
 /* ---------------- AppleCredentialManager ---------------- */
 bool AppleCredentialManager::init(OSDictionary *dictionary) {
+    fLock = nullptr;
+    fRegistry = nullptr;
+    fMode = 1;
     if (!IOService::init(dictionary)) return false;
     fLock = IOLockAlloc();
     if (!fLock) return false;
@@ -113,7 +116,6 @@ bool AppleCredentialManager::init(OSDictionary *dictionary) {
         fLock = nullptr;
         return false;
     }
-    fMode = 1;
     minimal_acm_registry_init(fRegistry);
     return true;
 }
@@ -156,6 +158,8 @@ void AppleCredentialManager::stop(IOService *provider) {
 
 void AppleCredentialManager::free(void) {
     if (fRegistry) {
+        volatile uint8_t *vp = reinterpret_cast<volatile uint8_t *>(fRegistry);
+        for (size_t i = 0; i < sizeof(MinimalACMRegistry); ++i) vp[i] = 0u;
         IOFree(fRegistry, sizeof(MinimalACMRegistry));
         fRegistry = nullptr;
     }
@@ -282,10 +286,10 @@ bool AppleCredentialManagerUserClient::initWithTask(task_t owningTask, void *sec
     }
     fTask = owningTask;
     fOwner = nullptr;
-    static unsigned openLogs = 0;
-    if (openLogs < 8) {
-        ++openLogs;
-        IOLog("UKE ACM: client open #%u type=%u\n", openLogs, (unsigned)type);
+    static volatile unsigned openLogs = 0;
+    const unsigned n = __atomic_add_fetch(&openLogs, 1u, __ATOMIC_RELAXED);
+    if (n <= 8u) {
+        IOLog("UKE ACM: client open #%u type=%u\n", n, (unsigned)type);
     }
     return true;
 }
@@ -293,8 +297,11 @@ bool AppleCredentialManagerUserClient::initWithTask(task_t owningTask, void *sec
 bool AppleCredentialManagerUserClient::start(IOService *provider) {
     if (!IOUserClient::start(provider)) return false;
     fOwner = OSDynamicCast(AppleCredentialManager, provider);
-    if (!fOwner) return false;
-    minimal_appleacm_stats[2] = minimal_appleacm_stats[2] + 1;
+    if (!fOwner) {
+        IOUserClient::stop(provider);
+        return false;
+    }
+    __atomic_add_fetch(&minimal_appleacm_stats[2], 1, __ATOMIC_RELAXED);
     return true;
 }
 

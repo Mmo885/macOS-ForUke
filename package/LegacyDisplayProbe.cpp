@@ -563,6 +563,7 @@ extern "C" void uke_bluetooth_probe(void) __attribute__((weak_import));
 extern "C" void uke_audio_probe(void) __attribute__((weak_import));
 extern "C" void uke_video_probe(void) __attribute__((weak_import));
 extern "C" void uke_sleep_probe(void) __attribute__((weak_import));
+extern "C" void uke_gunyah_probe(void) __attribute__((weak_import));
 extern "C" void minimal_appleacm_probe(void) __attribute__((weak_import));
 extern "C" void minimal_applesep_probe(void) __attribute__((weak_import));
 extern "C" void sheng_thermal_probe(void) __attribute__((weak_import));
@@ -657,6 +658,7 @@ void native_legacy_display_late_probe(void) {
     if (uke_keyboard_probe) uke_keyboard_probe();
     if (sheng_backlight_probe) sheng_backlight_probe();
     if (uke_sleep_probe) uke_sleep_probe();
+    if (uke_gunyah_probe) uke_gunyah_probe();
     if (uke_bluetooth_probe) uke_bluetooth_probe();
     if (uke_audio_probe) uke_audio_probe();
     if (uke_video_probe) uke_video_probe();
@@ -694,11 +696,15 @@ void native_legacy_display_late_probe(void) {
         OSArray *ranges=OSArray::withCapacity(1);
         if(nub && memory && ranges && parent && nub->init()) {
             ranges->setObject(memory);nub->setDeviceMemory(ranges);nub->setName("NativeGOPFramebuffer");
-            // Xiaomi Pad 7 (uke) panel density: 11.2 inch, 3200 x 2136 -> 345 DPI.
-            // Without dot-pitch WindowServer sees a 0 x 0 inch panel and picks unscaled 3200 x 2136;
-            // with 345 DPI it picks the crisp 2x Retina mode (1600 x 1068 points).
+            // Xiaomi Pad 7 (uke) panel density: physical is 11.2" (345 DPI), which puts 175% (197 DPI)
+            // and 150% (230 DPI) above macOS 27's 180 DPI recommendation cutoff for Displays scale icons.
+            // Reporting 264 DPI (above MacBook Pro 254 DPI -> still defaults to 2x Retina 1600x1068)
+            // brings all 5 HiDPI tiers (1280/1422/1600/1828/2132) under 180 DPI so System Settings
+            // renders the full graphical scale selector. Tunable via dot-pitch= boot-arg.
             {
-                const uint32_t dotsPerInch=345;
+                uint32_t dotsPerInch=264;
+                PE_parse_boot_argn("dot-pitch",&dotsPerInch,sizeof(dotsPerInch));
+                if(dotsPerInch<72 || dotsPerInch>600)dotsPerInch=264;
                 if(OSData *pitch=OSData::withBytes(&dotsPerInch,sizeof(dotsPerInch))){nub->setProperty("dot-pitch",pitch);pitch->release();}
             }
             nubAttached=nub->attach(parent);if(nubAttached)nubStarted=nub->start(parent);
@@ -725,7 +731,11 @@ void native_legacy_display_late_probe(void) {
                 } else {
                     SInt32 score=0;native_legacy_probe_match=(phase!=4 || dtAttached) && display->probe(nub,&score)==display;
                     if(native_legacy_probe_match)attached=display->attach(nub);
-                    if(attached){native_legacy_stage=5;started=display->start(nub);native_legacy_start_result=started;}
+                    if(attached){
+                        extern void uke_dpu9_backend_probe(void) __attribute__((weak_import));
+                        if(&uke_dpu9_backend_probe)uke_dpu9_backend_probe();
+                        native_legacy_stage=5;started=display->start(nub);native_legacy_start_result=started;
+                    }
                     if(started && phase==4) {
                         activeLegacyDisplay=display;activeGOPNub=nub;native_legacy_stage=10;
                         {

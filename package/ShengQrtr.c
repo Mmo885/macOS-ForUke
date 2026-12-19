@@ -7,6 +7,9 @@
 #include <stdint.h>
 #include "QcomQrtr.h"
 #include "ShengAdsp.h"
+void sheng_ssc_attach(QcomQrtr *q);
+void sheng_ssc_reset(void);
+void sheng_ssc_poll(QcomQrtr *q);
 /* Uke OEM ADSP IPCRTR intent sizes reach 0x4400 (DTS glink-edge). */
 
 /* [0] stage (1 channel registered, 2 link up, 3 the DSP's hello, negative: registration failed), [1] packets in, [2] data packets in,
@@ -90,10 +93,12 @@ static void linkState(void *context, int up)
         gQrtr.remote_count = 0;
         gQrtr.remote_node = QCOM_QRTR_NODE_BROADCAST;
         native_qrtr_stats[0] = 2;
+        sheng_ssc_reset();
         qcom_qrtr_start(&gQrtr);
     } else {
         native_qrtr_stats[11]++;
         native_qrtr_stats[0] = 1;
+        sheng_ssc_reset();
     }
     counters();
 }
@@ -102,6 +107,7 @@ static void linkReceive(void *context, const uint8_t *data, uint32_t length)
 {
     (void)context;
     qcom_qrtr_receive(&gQrtr, data, length);
+    sheng_ssc_poll(&gQrtr);
     counters();
 }
 
@@ -110,6 +116,7 @@ void sheng_qrtr_start(void)
     static const ShengAdspClient client = {linkState, linkReceive};
     qcom_qrtr_init(&gQrtr, kLocalNode, send, NULL);
     qcom_qrtr_add_service(&gQrtr, QCOM_SERVLOC_SERVICE, QCOM_SERVLOC_INSTANCE, kLocatorPort, locator, NULL);
+    sheng_ssc_attach(&gQrtr);
     gChannel = sheng_adsp_channel("IPCRTR", 0x4400, 10, 0, &client, NULL);
     native_qrtr_stats[0] = gChannel ? 1 : -1;
 }

@@ -657,7 +657,7 @@ void governorThread(void *, wait_result_t) {
     uint64_t memDownNs = 0;
     bool fastPoll = false;
     for (;;) {
-        IOSleep(fastPoll ? 8 : 16);
+        IOSleep(fastPoll ? 4 : 8);
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;
@@ -771,7 +771,7 @@ void governorThread(void *, wait_result_t) {
                 cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
             } else if (want < cur[d]) {
                 downNs[d] += ns;
-                if ((cur[d] == l.count && !boostAllowed) || downNs[d] >= 64000000ull) {
+                if ((cur[d] == l.count && !boostAllowed) || downNs[d] >= 250000000ull) {
                     cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
                 }
             } else {
@@ -926,8 +926,8 @@ extern "C" void sheng_cpufreq_poll(void) {
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 1000, frameMs = 300, framePct = 60, hidBoost = 1;
-    unsigned boostEn = 0, boostMaxC = 85, boostResumeC = 0, memBcmEn = 1;
+    unsigned mode = 0, capMHz = 0, minMHz = 691, eMinMHz = 576, boostMs = 1200, frameMs = 400, framePct = 85, hidBoost = 1;
+    unsigned boostEn = 1, boostMaxC = 85, boostResumeC = 0, memBcmEn = 1;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
     PE_parse_boot_argn("cpufreq-min", &minMHz, sizeof(minMHz));

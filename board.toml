@@ -731,8 +731,7 @@ kernel_args = [
   # "uke-dpu-scanout=3",
   # "sheng-gpu-pool=1536",
   # Upstream macOS 27.3 display vsync & Data protection emulation (NativeLegacyDisplay + kpi_vfs):
-  "vsync=120",
-  "vsync-fixed=1",
+  "vsync=144",
   "owner-dataprotect=1",
   # stage the owner-built NativeAdrenoMetal bundle (addon blob) into Data so the
   # render server opens a native Metal device; iconservicesagent then keeps
@@ -764,11 +763,12 @@ kernel_args = [
   "uke-wifi=3",
   "dpu-scanout=2",
   # "sheng-wifi-aj=1",
-  # "sheng-log=1",  # bt234 acm-audit round: parked to free 11 B for acm=2 (kernel_args <= 1000 B)
+  # "sheng-log=1",  # UkeLastLog.c now falls back to `log=1` below (0 extra kernel_args bytes; pass sheng-log=0 to disable)
   # "uke-log-first=2961408",
   # "uke-log-last=61949946",
   # "ath11k-debug-mask=0", (default 0x0 in WifiAth11k.cpp)
-  # "interrupt-masked-debug-mode=0",  # moved to [adt.chosen.machine-timeouts.u32] to keep kernel_args <= 1000 B
+  # "interrupt-masked-debug-mode=0",  # moved to [adt.chosen.machine-timeouts.u32]
+  # "amfi_get_out_of_my_way=1",       # stripped before public sync per AGENTS.md
   "gpu-power=9",
   "gpu-metal=1",
   "gpu-dcvs=1",

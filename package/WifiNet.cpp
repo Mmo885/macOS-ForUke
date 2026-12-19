@@ -50,6 +50,9 @@ extern "C" uint64_t mach_continuous_time(void);
 extern "C" bool sheng_ethernet_wifi_attach(int (*output)(mbuf_t), int (*request)(unsigned long, void *),
                                            int (*kernelRequest)(unsigned long, void *, void *, uint32_t)) __attribute__((weak_import));
 extern "C" void sheng_ethernet_wifi_link(bool up) __attribute__((weak_import));
+extern "C" void sheng_ethernet_wifi_speed(uint64_t bps) __attribute__((weak_import));
+extern "C" void sheng_wifi_awdl_radio_power(int on) __attribute__((weak_import));
+extern "C" void sheng_wifi_awdl_sleep_quiesce(void) __attribute__((weak_import));
 extern "C" ifnet_t sheng_ethernet_ifnet(void) __attribute__((weak_import));
 extern "C" volatile int sheng_ethernet_state __attribute__((weak_import));
 
@@ -58,6 +61,7 @@ extern "C" volatile int sheng_ethernet_state __attribute__((weak_import));
 
 // (the header declares it without C linkage; the symbol is the C one)
 extern "C" int sheng_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
+extern "C" errno_t ifnet_set_link_quality(ifnet_t interface, int quality);
 
 namespace {
 
@@ -75,7 +79,7 @@ enum {
   kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20, kAssociateResult = 21,
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
   kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kChannelsInfo = 207, kHwSupportedChannels = 254,
-  kBeaconScanCache = 390,
+  kBeaconScanCache = 390, kVirtualIfState = 503,
 };
 // events
 enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };
@@ -174,11 +178,32 @@ void post_event(uint32_t code, const void *payload, size_t length) {
   const int error = sheng_kev_post(&msg);
   if (code != kEvScanDone || error) log(6, "wifi-net: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);
 }
+// XNU IFNET_LQM_THRESH_* values: configd publishes this as LinkQuality, and apsd
+// refuses to connect (blocking iCloud sign-in and push notifications) while LQM is off.
+enum : int32_t { kLqmOff = -2, kLqmMinimallyViable = 20, kLqmPoor = 50, kLqmGood = 100 };
+int32_t gLastLqm = -999;
+int32_t lqm_from_rssi(bool authorized, int32_t rssi_dbm) {
+  if (!authorized) return kLqmOff;
+  if (!rssi_dbm || rssi_dbm >= -75) return kLqmGood;
+  return rssi_dbm >= -82 ? kLqmPoor : kLqmMinimallyViable;
+}
+void update_link_quality(bool authorized, int32_t rssi_dbm) {
+  ifnet_t ifp = current_ifnet();
+  if (!ifp) return;
+  const int32_t q = lqm_from_rssi(authorized, rssi_dbm);
+  if (q == gLastLqm) return;
+  if (ifnet_set_link_quality(ifp, q) == 0) {
+    gLastLqm = q;
+    log(6, "wifi-net: link quality -> %d (auth=%d rssi=%d)", q, authorized ? 1 : 0, rssi_dbm);
+  }
+}
+
 // link state for the network configuration: the interface's flags and the stack's own link events
 void post_link(bool up) {
   if (gUsingEthernet && sheng_ethernet_wifi_link) sheng_ethernet_wifi_link(up);
   ifnet_t ifp = current_ifnet();
   if (!ifp) return;
+  if (!up) update_link_quality(false, 0);
   ifnet_set_flags(ifp, up ? IFF_RUNNING : 0, IFF_RUNNING);
   struct { struct net_event_data data; } payload; memset(&payload, 0, sizeof payload);
   payload.data.if_family = IFNET_FAMILY_ETHERNET; payload.data.if_unit = 0; snprintf(payload.data.if_name, sizeof payload.data.if_name, "en");
@@ -252,6 +277,7 @@ void on_connect_done(int result) {
   if (result == NW_RES_OK) {
     post_event(kEvSsidChanged, nullptr, 0); post_event(kEvBssidChanged, nullptr, 0);
     nw_wifi_status st; nw_wifi_status_get(&st);
+    update_link_quality(true, st.signal_dbm);
     link_event ev; memset(&ev, 0, sizeof ev); ev.rssi = st.signal_dbm; ev.noise = static_cast<uint16_t>(-95); ev.snr = st.signal_dbm > -95 ? st.signal_dbm + 95 : 0;
     post_event(kEvLinkChanged, &ev, sizeof ev);
   }
@@ -263,6 +289,7 @@ void on_link_lost(int reason) {
 }
 void on_link_update(const nw_wifi_status *status) {
   if (!gPower || gLinkSuppressed || status->state != NW_STA_UP || status->signal_dbm >= 0) return;
+  update_link_quality(true, status->signal_dbm);
   link_event event{}; event.rssi = status->signal_dbm;
   event.noise = static_cast<uint16_t>(-95); event.snr = status->signal_dbm > -95 ? status->signal_dbm + 95 : 0;
   post_event(kEvLinkChanged, &event, sizeof event);
@@ -329,7 +356,7 @@ mbuf_t allocate_rx(size_t length) {
   if (length <= 2048) {
     if (!gRxSpare) {
       unsigned chunks = 1;
-      if (!mbuf_allocpacket_list(16, MBUF_DONTWAIT, 2048, &chunks, &gRxSpare)) gRxBulkAllocations++;
+      if (!mbuf_allocpacket_list(32, MBUF_DONTWAIT, 2048, &chunks, &gRxSpare)) gRxBulkAllocations++;
     }
     if (gRxSpare) {
       mbuf_t packet = gRxSpare; gRxSpare = mbuf_nextpkt(packet);
@@ -392,7 +419,7 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
 }
 int flat_read(void *context, size_t offset, void *destination, size_t length) { memcpy(destination, static_cast<uint8_t *>(context) + offset, length); return 0; }
 void on_rx(const uint8_t *eth, size_t length) { on_rx_packet(const_cast<uint8_t *>(eth), length, flat_read); }
-const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx, flush_rx, on_rx_packet, on_link_update };
+const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx, flush_rx, on_rx_packet, on_link_update, nullptr };
 
 // ---- the interface ----
 int mbuf_read(void *context, size_t offset, void *destination, size_t length) { return mbuf_copydata(static_cast<mbuf_t>(context), offset, length, destination); }
@@ -586,6 +613,12 @@ int apple80211(bool set, apple80211req &rq, bool kernelBuf = false) {
       memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a);
       return r ? EINVAL : 0; }
     case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); disconnect_user(); return 0;
+    case kVirtualIfState: {
+      static uint32_t gVirtualIfState[5];
+      if (rq.req_len != sizeof gVirtualIfState || !rq.req_data) return EINVAL;
+      if (copy_in(rq, gVirtualIfState, sizeof gVirtualIfState, kernelBuf)) return EFAULT;
+      return 0;
+    }
     case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
     default: return EOPNOTSUPP;
     }
@@ -903,6 +936,8 @@ void trafficLog(void *, wait_result_t) {
           static_cast<unsigned long long>(control.flush_again));
     }
     if (st.state != NW_STA_UP) continue;
+    if (gUsingEthernet && sheng_ethernet_wifi_speed && st.tx_rate_100kbps)
+      sheng_ethernet_wifi_speed(static_cast<uint64_t>(st.tx_rate_100kbps) * 100000ULL);
     check_input(); if (diagnostics && second % 10 == 0) log_traffic();
   }
 }
@@ -993,6 +1028,7 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
 }
 
 extern "C" void uke_wifi_net_sleep(void) {
+  if (sheng_wifi_awdl_sleep_quiesce) sheng_wifi_awdl_sleep_quiesce();
   if (!gPower) return;
   __atomic_store_n(&gSleepSavedPower, true, __ATOMIC_RELEASE);
   nw_wifi_power(0);

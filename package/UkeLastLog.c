@@ -1028,7 +1028,11 @@ uke_last_log_start(void)
 	{
 		uint32_t enabled = 0;
 
-		ukeShengLog = PE_parse_boot_argn("sheng-log", &enabled, (int)sizeof(enabled)) && enabled == 1;
+		if (PE_parse_boot_argn("sheng-log", &enabled, (int)sizeof(enabled))) {
+			ukeShengLog = (enabled == 1);
+		} else if (PE_parse_boot_argn("log", &enabled, (int)sizeof(enabled))) {
+			ukeShengLog = (enabled == 1);
+		}
 	}
 #endif
 	if (kernel_thread_start_priority(uke_last_log_writer, NULL, BASEPRI_KERNEL, &thread) == KERN_SUCCESS) {
