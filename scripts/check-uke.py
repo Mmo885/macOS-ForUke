@@ -26,7 +26,7 @@ if __name__ == '__main__':
     reservations = []
     for node in nodes:
         values = cells('/reserved-memory/' + node, 'reg')
-        if not values or node == 'ramoops_region':
+        if not values or node == 'ramoops_region' or node.startswith(('mpss_region', 'trust_ui_vm', 'oem_vm')):
             continue
         # Static reservations are the no-map nodes. splash_region is a fixed
         # display carveout even though it is not no-map; ramoops and the CMA

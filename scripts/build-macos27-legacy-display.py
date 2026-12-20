@@ -568,6 +568,23 @@ if hid_abi_path.is_file():
                 if not line.rstrip().endswith('\\'):
                     in_args = False
         (hdk_dir / 'IOHIDDevice.h').write_text('\n'.join(hdk_lines) + '\n')
+    # On macOS host SDKs, -idirafter <MacOSX.sdk>/usr/include exposes userspace MacTypes.h which
+    # redefines AbsoluteTime/Boolean/Debugger from XNU's libkern/OSTypes.h. Provide a kernel-safe shim.
+    (hid_inc / 'MacTypes.h').write_text(
+        '#pragma once\n'
+        '#define __MACTYPES__ 1\n'
+        '#include <libkern/OSTypes.h>\n'
+        'typedef SInt32 OSStatus;\n'
+        'typedef UInt32 FourCharCode;\n'
+        'typedef FourCharCode OSType;\n'
+        'typedef UInt16 UniChar;\n'
+        'typedef UInt8 Byte;\n'
+        'typedef SInt8 SignedByte;\n'
+        'typedef UInt32 ByteCount;\n'
+        'typedef UInt32 ItemCount;\n'
+        'typedef void *LogicalAddress;\n'
+        'typedef const void *ConstLogicalAddress;\n'
+    )
     dev_root = Path(os.environ.get('UNIXNU_DEVICE', '')) if os.environ.get('UNIXNU_DEVICE') else None
     hid_cpp = next(p for p in (
         ROOT / 'drivers/ShengHidInput/NativeHidInput.cpp',
