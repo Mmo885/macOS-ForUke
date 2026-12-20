@@ -16,7 +16,7 @@ on:
       native_metal_commit:
         description: 'UniXNU/NativeMetal commit'
         required: true
-        default: '82c2454f2289ec37954a408a5d9f8cbb690046c2'
+        default: '24d15979cf470f90b312c2c5db42f41a80638e0b'
       xcode:
         description: 'Xcode version on macos-26 (/Applications/Xcode_<version>.app)'
         required: true
@@ -75,9 +75,9 @@ jobs:
           set -x
           rm -rf drivers/NativeMetal
           git clone --no-checkout https://github.com/UniXNU/NativeMetal.git drivers/NativeMetal
-          git -C drivers/NativeMetal fetch --depth 1 origin "${{ inputs.native_metal_commit || '82c2454f2289ec37954a408a5d9f8cbb690046c2' }}"
+          git -C drivers/NativeMetal fetch --depth 1 origin "${{ inputs.native_metal_commit || '24d15979cf470f90b312c2c5db42f41a80638e0b' }}"
           git -C drivers/NativeMetal checkout --detach FETCH_HEAD
-          git -C drivers/NativeMetal apply "$GITHUB_WORKSPACE/device/.github/patches/a732-pr81-on-82c2454f.patch"
+          git -C drivers/NativeMetal apply "$GITHUB_WORKSPACE/device/.github/patches/nativemetal-24d1597-pr86-pr83-a732.patch"
           git -C drivers/NativeMetal rev-parse HEAD
           git -C drivers/NativeMetal diff --stat
 
@@ -355,8 +355,221 @@ jobs:
       - name: Upload NativeAdrenoMetalV2 macOS 27.3 artifact
         uses: actions/upload-artifact@v4
         with:
-          name: macos27-native-metal-82c2454f-pr81
+          name: macos27-native-metal-24d1597-pr86-pr83-a732
           path: |
             UniXNU/build/native-metal-macos27/NativeAdrenoMetalV2.bundle
             UniXNU/build/native-metal-macos27/trust.json
+          retention-days: 14
+
+  turnip-16k-a732:
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Diagnose runner environment
+        run: |
+          set -x
+          REQ="/Applications/Xcode_${{ inputs.xcode || '26.6' }}.app/Contents/Developer"
+          if [ -d "$REQ" ]; then
+            DEV="$REQ"
+          else
+            LATEST="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1)"
+            [ -n "$LATEST" ] && DEV="$LATEST/Contents/Developer" || DEV="$(xcode-select -p)"
+          fi
+          echo "DEVELOPER_DIR=$DEV" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$DEV"
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-path
+
+      - name: Check out UniXNU/UniXNU at pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.core_commit || 'e7b934c3bc393ad328243474311d2b9c2b9c2c79' }}
+          submodules: false
+          path: UniXNU
+
+      - name: Check out UniXNU/Adreno740 ABI headers
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/Adreno740
+          ref: main
+          path: UniXNU/drivers/Adreno740
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install build dependencies
+        run: |
+          set -x
+          for attempt in 1 2 3; do
+            if brew install glslang bison flex ninja pkg-config; then break; fi
+            brew update --quiet || true
+            sleep $((attempt * 10))
+          done
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+          python3 -m venv UniXNU/.cache/mesa-venv
+          UniXNU/.cache/mesa-venv/bin/pip install --quiet meson ninja mako pyyaml packaging
+          echo "$(pwd)/UniXNU/.cache/mesa-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch pinned Mesa and apply UniXNU + 16 KiB + A732 Turnip patches
+        working-directory: UniXNU
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+          from pathlib import Path
+
+          pins = json.loads(Path('scripts/data/adreno-compiler-inputs.json').read_text())
+          commit = pins['mesa']['commit']
+          mesa = Path('.cache/mesa-work')
+          mesa.mkdir(parents=True, exist_ok=True)
+          subprocess.run(['git', '-C', str(mesa), 'init', '-q'], check=True)
+          for url in (
+              'https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa',
+              'https://gitlab.freedesktop.org/mesa/mesa.git',
+          ):
+              r = subprocess.run(['git', '-C', str(mesa), 'fetch', '--depth', '1', url, commit])
+              if r.returncode == 0:
+                  subprocess.run(['git', '-C', str(mesa), 'checkout', '--detach', 'FETCH_HEAD'], check=True)
+                  print('Fetched Mesa', commit, 'from', url)
+                  break
+          else:
+              sys.exit('Failed to fetch Mesa ' + commit)
+
+          for patch_rel in pins['patches']:
+              p = Path(patch_rel).resolve()
+              subprocess.run(['git', '-C', str(mesa), 'apply', str(p)], check=True)
+              print('Applied', patch_rel)
+
+          # Apply 16 KiB native page + gpu-metal=2 auto-fallback optimizations on Turnip Darwin KMD
+          knl = mesa / 'src/freedreno/vulkan/tu_knl_darwin.cc'
+          s = knl.read_text()
+          old_sc = (
+              'static uint64_t\n'
+              'darwin_size_class(uint64_t size)\n'
+              '{\n'
+              '   size = (size + 4095) & ~(uint64_t)4095;\n'
+              '   if (size <= 16384)\n'
+              '      return size;'
+          )
+          new_sc = (
+              'static uint64_t\n'
+              'darwin_size_class(uint64_t size)\n'
+              '{\n'
+              '   uint64_t pg = (uint64_t)os_page_size;\n'
+              '   if (pg < 4096) pg = 4096;\n'
+              '   size = (size + pg - 1) & ~(pg - 1);\n'
+              '   if (size <= (pg > 16384 ? pg : 16384))\n'
+              '      return size;'
+          )
+          assert old_sc in s, 'darwin_size_class pattern not found'
+          s = s.replace(old_sc, new_sc, 1)
+
+          old_open = (
+              '   io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(service_name));\n'
+              '   if (!service)\n'
+              '      return vk_startup_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER, "%s is not published", service_name);'
+          )
+          new_open = (
+              '   io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(service_name));\n'
+              '   if (!service && strcmp(service_name, "IOAcceleratorES") == 0) {\n'
+              '      service_name = "NativeAdrenoGpuPublished";\n'
+              '      service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(service_name));\n'
+              '   }\n'
+              '   if (!service)\n'
+              '      return vk_startup_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER, "%s is not published", service_name);'
+          )
+          if old_open in s:
+              s = s.replace(old_open, new_open, 1)
+              print('Patched darwin_open NativeAdrenoGpuPublished fallback')
+          knl.write_text(s)
+
+          dev_cc = mesa / 'src/freedreno/vulkan/tu_device.cc'
+          ds = dev_cc.read_text()
+          old_align = 'props->minImportedHostPointerAlignment = 4096;'
+          new_align = 'props->minImportedHostPointerAlignment = (VkDeviceSize)sysconf(_SC_PAGESIZE);'
+          assert old_align in ds, 'minImportedHostPointerAlignment not found'
+          dev_cc.write_text(ds.replace(old_align, new_align, 1))
+          print('Patched 16 KiB darwin_size_class + minImportedHostPointerAlignment')
+          PY
+
+      - name: Build 16 KiB + A732 libvulkan_freedreno.dylib (arm64e)
+        working-directory: UniXNU
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, shutil, subprocess, sys
+          from pathlib import Path
+
+          ROOT = Path('.').resolve()
+          SOURCE = ROOT / '.cache/mesa-work'
+          OUT = ROOT / 'build/turnip-16k-macos27'
+          OUT.mkdir(parents=True, exist_ok=True)
+
+          def read(cmd):
+              return subprocess.check_output([str(c) for c in cmd], text=True).strip()
+
+          sdk = read(['xcrun', '--sdk', 'macosx', '--show-sdk-path'])
+          find = lambda tool: read(['xcrun', '--sdk', 'macosx', '--find', tool])
+          flags = ['-target', 'arm64e-apple-macos15.0', '-isysroot', sdk,
+                   '-fstack-protector-strong', '-DHAVE_DLFCN_H=1', '-D_DARWIN_C_SOURCE=1']
+          cross = ROOT / 'build/turnip-16k.cross'
+          cross.write_text(
+              '[binaries]\n'
+              f'c = {find("clang")!r}\n'
+              f'cpp = {find("clang++")!r}\n'
+              f'objc = {find("clang")!r}\n'
+              f'ar = {find("ar")!r}\n'
+              f'strip = {find("strip")!r}\n'
+              "pkg-config = '/usr/bin/false'\n"
+              "[host_machine]\nsystem = 'darwin'\ncpu_family = 'aarch64'\ncpu = 'arm64'\nendian = 'little'\n"
+              "[properties]\nneeds_exe_wrapper = true\n[built-in options]\n" +
+              ''.join(f'{k} = {flags!r}\n' for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args', 'cpp_link_args', 'objc_link_args'))
+          )
+          env = os.environ.copy()
+          env['PATH'] = str(ROOT / '.cache/mesa-venv/bin') + ':' + env['PATH']
+          opts = [
+              '-Dgallium-drivers=', '-Dvulkan-drivers=freedreno', '-Dfreedreno-kmds=darwin',
+              '-Dtu-darwin-abi-dir=' + str(ROOT / 'drivers/Adreno740'), '-Dplatforms=macos',
+              '-Dglx=disabled', '-Degl=disabled', '-Dgbm=disabled', '-Dopengl=false',
+              '-Dgles1=disabled', '-Dgles2=disabled', '-Dllvm=disabled', '-Dshared-glapi=disabled',
+              '-Dxmlconfig=disabled', '-Dshader-cache=enabled', '-Dtools=', '-Dbuild-tests=false',
+              '-Dvideo-codecs=', '-Dvulkan-layers=', '-Dlibunwind=disabled', '-Dlmsensors=disabled',
+              '-Dvalgrind=disabled', '-Dexpat=disabled', '-Dzstd=disabled',
+              '-Dbuildtype=release', '-Db_ndebug=true', '-Dtu-build-id=uke-16k-a732-v1',
+          ]
+          subprocess.run([str(ROOT / '.cache/mesa-venv/bin/meson'), 'setup', str(OUT), str(SOURCE),
+                          '--wrap-mode=nodownload', '--cross-file', str(cross)] + opts, env=env, check=True)
+          subprocess.run(['ninja', '-C', str(OUT), '-j6'], env=env, check=True)
+
+          lib = OUT / 'src/freedreno/vulkan/libvulkan_freedreno.dylib'
+          assert lib.is_file(), 'libvulkan_freedreno.dylib not produced'
+          subprocess.run(['strip', '-x', str(lib)], check=True)
+          subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', str(lib)], check=True)
+          syms = read(['nm', '-gU', str(lib)])
+          assert ' T _vk_icdGetInstanceProcAddr' in syms
+          assert ' T _vkGetInstanceProcAddr' in syms
+          out_dir = ROOT / 'build/turnip-16k-out'
+          out_dir.mkdir(parents=True, exist_ok=True)
+          dst = out_dir / 'libvulkan_freedreno.dylib'
+          shutil.copy2(lib, dst)
+          sha = hashlib.sha256(dst.read_bytes()).hexdigest()
+          (out_dir / 'turnip-build.json').write_text(json.dumps({
+              'mesa_commit': '85fda3b36405bcaea8bffc64aa4f2651dc90770d',
+              'target': 'arm64e-apple-macos15.0',
+              'features': ['16k-darwin_size_class', '16k-minImportedHostPointerAlignment', 'NativeAdrenoGpuPublished-fallback', 'A732-0x43030b00'],
+              'size': dst.stat().st_size,
+              'sha256': sha,
+          }, indent=2) + '\n')
+          print(f'SUCCESS libvulkan_freedreno.dylib ({dst.stat().st_size} bytes, sha256={sha})')
+          PY
+
+      - name: Upload 16 KiB + A732 Turnip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos27-turnip-16k-a732
+          path: |
+            UniXNU/build/turnip-16k-out/libvulkan_freedreno.dylib
+            UniXNU/build/turnip-16k-out/turnip-build.json
           retention-days: 14

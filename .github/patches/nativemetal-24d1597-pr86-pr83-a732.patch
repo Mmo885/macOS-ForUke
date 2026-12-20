@@ -1,0 +1,1800 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index 1cbabe7..f71c1fb 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -12,6 +12,7 @@
+ extern "C" {
+ #endif
+ 
++#define NM_AIR_CHIP_ADRENO_732      UINT32_C(0x43030b00) /* Mesa FD735 */
+ #define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
+ #define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)
+ #define NM_AIR_CABI_VERSION         UINT32_C(6) /* v6: runtime UBO integer-divisor specialization + global_addr_buffer_mask + is_constant_buffer */
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 360e292..4836a0b 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -4975,7 +4975,8 @@ private:
+         return (nc == 1) ? lanes[0] : nir_vec(&b_, lanes, nc);
+     }
+ 
+-    bool lower_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out, uint32_t load_val_id = 0u) {
++    bool lower_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out,
++                    uint32_t load_val_id = 0u, bool atomic_access = false) {
+         if (!bf16_lowering_enabled() && type_uses_bfloat(res_tid)) {
+             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
+         }
+@@ -5246,7 +5247,9 @@ private:
+                 nir_def *addr = effective_global_va(ptr);
+                 struct _nir_load_global_indices gidx{};
+                 if (ptr.is_constant_space) {
+-                    gidx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
++                    // Mark read-only without ACCESS_CAN_REORDER so Mesa's nir_opt_preamble never
++                    // hoists raw 64-bit `ldg` off potentially-NULL Tier-2 pointers into shps..shpe.
++                    gidx.access = ACCESS_NON_WRITEABLE;
+                 }
+                 gidx.align_mul = std::max(8u, align);
+                 gidx.align_offset = 0;
+@@ -5472,11 +5475,11 @@ private:
+         if (ptr.kind == PtrKind::GlobalAddr) {
+             nir_def *addr = effective_global_va(ptr);
+             const uint32_t elem_bytes = std::max(1u, load_bs / 8u);
+-            const enum gl_access_qualifier gacc = ptr.is_constant_space
+-                ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)
+-                : (!(ptr.access & NM_AIR_ACCESS_WRITE)
+-                       ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE)
+-                       : static_cast<enum gl_access_qualifier>(0));
++            const enum gl_access_qualifier gacc = atomic_access
++                ? static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE)
++                : ((ptr.is_constant_space || !(ptr.access & NM_AIR_ACCESS_WRITE))
++                    ? ACCESS_NON_WRITEABLE
++                    : static_cast<enum gl_access_qualifier>(0));
+             nir_def *v = nullptr;
+             if (nc <= 4u) {
+                 struct _nir_load_global_indices gidx{};
+@@ -5522,9 +5525,12 @@ private:
+                 if (nir_def *addr = materialize_buffer_va(ptr)) {
+                     const uint32_t elem_bytes = std::max(1u, load_bs / 8u);
+                     nir_def *v = nullptr;
++                    const enum gl_access_qualifier gacc = atomic_access
++                        ? static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE)
++                        : static_cast<enum gl_access_qualifier>(0);
+                     if (nc <= 4u) {
+                         struct _nir_load_global_indices gidx{};
+-                        gidx.access = static_cast<enum gl_access_qualifier>(0);
++                        gidx.access = gacc;
+                         gidx.align_mul = eff_align;
+                         gidx.align_offset = 0;
+                         v = _nir_build_load_global(&b_, nc, load_bs, addr, gidx);
+@@ -5534,7 +5540,7 @@ private:
+                             const uint32_t chunk = std::min(4u, nc - ci);
+                             nir_def *caddr = (ci == 0) ? addr : nir_iadd_imm(&b_, addr, static_cast<int64_t>(ci * elem_bytes));
+                             struct _nir_load_global_indices gidx{};
+-                            gidx.access = static_cast<enum gl_access_qualifier>(0);
++                            gidx.access = gacc;
+                             gidx.align_mul = eff_align;
+                             gidx.align_offset = 0;
+                             nir_def *cv = _nir_build_load_global(&b_, chunk, load_bs, caddr, gidx);
+@@ -5584,7 +5590,11 @@ private:
+                 !ptr.is_promoted_lsu_ssbo &&
+                 ((ptr.address_space == 2u) || ptr.is_promoted_tp_argbuf ||
+                  !module_has_device_writes_ || is_cfg_ro_direct);
+-            if (ptr.is_promoted_lsu_ssbo) {
++            if (atomic_access) {
++                // Atomic memory participates in cross-invocation ordering. Do not route it
++                // through the reorderable TP path or allow a stale TP L1 value to satisfy it.
++                idx.access = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE);
++            } else if (ptr.is_promoted_lsu_ssbo) {
+                 // TP-saturated Fragment shader promoted SSBO: omit ACCESS_CAN_REORDER and tag
+                 // ACCESS_COHERENT so Mesa ir3 routes through LSU `ldib.b.untyped.1d.*` (hardware
+                 // bounds-checked via t# SSBO descriptor, executing in parallel with saturated TP).
+@@ -5691,6 +5701,9 @@ private:
+             nir_def *sh_off = threadgroup_offset(ptr, off);
+             struct _nir_load_shared_indices idx{};
+             idx.base = 0;
++            if (atomic_access) {
++                idx.access = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE);
++            }
+             idx.align_mul = eff_align;
+             idx.align_offset = 0;
+             nir_def *v = _nir_build_load_shared(&b_, nc, load_bs, sh_off, idx);
+@@ -5704,7 +5717,7 @@ private:
+             if (eval_const_bool(ptr.sel_cond, bv)) {
+                 PointerRef chosen = bv ? *ptr.sel_true : *ptr.sel_false;
+                 chosen.byte_offset = off;
+-                return lower_load(chosen, res_tid, align, out);
++                return lower_load(chosen, res_tid, align, out, 0u, atomic_access);
+             }
+             const bool t_dead = ptr_tree_is_dead_or_null(*ptr.sel_true);
+             const bool f_dead = ptr_tree_is_dead_or_null(*ptr.sel_false);
+@@ -5720,21 +5733,21 @@ private:
+                 // Fall through to honest failure below
+             } else if (t_ok && !f_ok && !f_dead) {
+                 tp.byte_offset = off;
+-                return lower_load(tp, res_tid, align, out);
++                return lower_load(tp, res_tid, align, out, 0u, atomic_access);
+             } else if (f_ok && !t_ok && !t_dead) {
+                 fp_p.byte_offset = off;
+-                return lower_load(fp_p, res_tid, align, out);
++                return lower_load(fp_p, res_tid, align, out, 0u, atomic_access);
+             } else {
+                 nir_variable *tmp = create_temp_var(glsl_type_for(res_tid), "sel_ld");
+                 tp.byte_offset = off;
+                 fp_p.byte_offset = off;
+                 nir_if *nif = nir_push_if(&b_, ptr.sel_cond);
+                 AirVal tv = t_ok ? AirVal{} : make_zero_val(res_tid);
+-                if (t_ok && !lower_load(tp, res_tid, align, tv)) return false;
++                if (t_ok && !lower_load(tp, res_tid, align, tv, 0u, atomic_access)) return false;
+                 if (tv.ssa) nir_store_var(&b_, tmp, tv.ssa, (1u << tv.ssa->num_components) - 1u);
+                 nir_push_else(&b_, nif);
+                 AirVal fv = f_ok ? AirVal{} : make_zero_val(res_tid);
+-                if (f_ok && !lower_load(fp_p, res_tid, align, fv)) return false;
++                if (f_ok && !lower_load(fp_p, res_tid, align, fv, 0u, atomic_access)) return false;
+                 if (fv.ssa) nir_store_var(&b_, tmp, fv.ssa, (1u << fv.ssa->num_components) - 1u);
+                 nir_pop_if(&b_, nif);
+                 out.ssa = nir_load_var(&b_, tmp);
+@@ -5827,7 +5840,7 @@ private:
+         }
+     }
+ 
+-    bool lower_store(const PointerRef &ptr, const AirVal &val, uint32_t align) {
++    bool lower_store(const PointerRef &ptr, const AirVal &val, uint32_t align, bool atomic_access = false) {
+         if (!bf16_lowering_enabled() && type_uses_bfloat(val.type_id)) {
+             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
+         }
+@@ -6047,6 +6060,9 @@ private:
+             if (nc <= 4u) {
+                 struct _nir_store_global_indices gidx{};
+                 gidx.write_mask = wrmask;
++                if (atomic_access) {
++                    gidx.access = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE);
++                }
+                 gidx.align_mul = eff_align;
+                 gidx.align_offset = 0;
+                 _nir_build_store_global(&b_, sv, addr, gidx);
+@@ -6059,6 +6075,9 @@ private:
+                     nir_def *cv = (chunk == 1) ? clanes[0] : nir_vec(&b_, clanes, chunk);
+                     struct _nir_store_global_indices gidx{};
+                     gidx.write_mask = (1u << chunk) - 1u;
++                    if (atomic_access) {
++                        gidx.access = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE);
++                    }
+                     gidx.align_mul = eff_align;
+                     gidx.align_offset = 0;
+                     _nir_build_store_global(&b_, cv, caddr, gidx);
+@@ -6106,6 +6125,9 @@ private:
+                     if (nc <= 4u) {
+                         struct _nir_store_global_indices gidx{};
+                         gidx.write_mask = wrmask;
++                        if (atomic_access) {
++                            gidx.access = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE);
++                        }
+                         gidx.align_mul = eff_align;
+                         gidx.align_offset = 0;
+                         _nir_build_store_global(&b_, sv, addr, gidx);
+@@ -6118,6 +6140,9 @@ private:
+                             nir_def *cv = (chunk == 1) ? clanes[0] : nir_vec(&b_, clanes, chunk);
+                             struct _nir_store_global_indices gidx{};
+                             gidx.write_mask = (1u << chunk) - 1u;
++                            if (atomic_access) {
++                                gidx.access = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE);
++                            }
+                             gidx.align_mul = eff_align;
+                             gidx.align_offset = 0;
+                             _nir_build_store_global(&b_, cv, caddr, gidx);
+@@ -6132,6 +6157,9 @@ private:
+                                : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
+             struct _nir_store_ssbo_indices idx{};
+             idx.write_mask = wrmask;
++            if (atomic_access) {
++                idx.access = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE);
++            }
+             idx.align_mul = eff_align;
+             idx.align_offset = 0;
+             _nir_build_store_ssbo(&b_, sv, buf, off, idx);
+@@ -6142,6 +6170,9 @@ private:
+             struct _nir_store_shared_indices idx{};
+             idx.base = 0;
+             idx.write_mask = wrmask;
++            if (atomic_access) {
++                idx.access = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE);
++            }
+             idx.align_mul = eff_align;
+             idx.align_offset = 0;
+             _nir_build_store_shared(&b_, sv, sh_off, idx);
+@@ -6152,7 +6183,7 @@ private:
+             if (eval_const_bool(ptr.sel_cond, bv)) {
+                 PointerRef chosen = bv ? *ptr.sel_true : *ptr.sel_false;
+                 chosen.byte_offset = off;
+-                return lower_store(chosen, val, align);
++                return lower_store(chosen, val, align, atomic_access);
+             }
+             const bool t_writable = ptr_tree_has_writable_leaf(*ptr.sel_true);
+             const bool f_writable = ptr_tree_has_writable_leaf(*ptr.sel_false);
+@@ -6170,10 +6201,10 @@ private:
+             ++dynamic_cf_depth_;
+             nir_if *nif = nir_push_if(&b_, ptr.sel_cond);
+             bool ok = true;
+-            if (t_writable) ok = lower_store(tp, val, align);
++            if (t_writable) ok = lower_store(tp, val, align, atomic_access);
+             if (f_writable) {
+                 nir_push_else(&b_, nif);
+-                if (ok) ok = lower_store(fp_p, val, align);
++                if (ok) ok = lower_store(fp_p, val, align, atomic_access);
+             }
+             nir_pop_if(&b_, nif);
+             --dynamic_cf_depth_;
+@@ -7992,12 +8023,12 @@ private:
+             return true;
+         }
+         if (starts_with(name, "air.store.device_coherent.") && args.size() >= 2) {
+-            if (args[0].is_ptr) return lower_store(args[0].ptr, args[1], 4);
+-            if (args[1].is_ptr) return lower_store(args[1].ptr, args[0], 4);
++            if (args[0].is_ptr) return lower_store(args[0].ptr, args[1], 4, true);
++            if (args[1].is_ptr) return lower_store(args[1].ptr, args[0], 4, true);
+             return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing pointer");
+         }
+         if (starts_with(name, "air.load.device_coherent.") && !args.empty() && args[0].is_ptr) {
+-            return lower_load(args[0].ptr, inst.type_id, 4, out);
++            return lower_load(args[0].ptr, inst.type_id, 4, out, 0u, true);
+         }
+         if ((starts_with(name, "llvm.fshl.") || starts_with(name, "llvm.fshr.")) &&
+             args.size() >= 3 && args[0].ssa && args[1].ssa && args[2].ssa) {
+@@ -8024,10 +8055,10 @@ private:
+             }
+             const PointerRef &ptr = args[0].ptr;
+             if (contains(name, ".load.")) {
+-                return lower_load(ptr, inst.type_id, 4, out);
++                return lower_load(ptr, inst.type_id, 4, out, 0u, true);
+             }
+             if (contains(name, ".store.") && args.size() >= 2) {
+-                return lower_store(ptr, args[1], 4);
++                return lower_store(ptr, args[1], 4, true);
+             }
+             if (contains(name, ".cmpxchg.") && args.size() >= 3 && args[2].ssa) {
+                 if (args[1].ssa) {
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 2145d7d..6a4cc99 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -265,7 +265,7 @@ extern "C" {
+ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
+     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
+     *out_compiler = nullptr;
+-    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
++    if (chip_id != NM_AIR_CHIP_ADRENO_732 && chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
+         return NM_AIR_ERR_UNSUPPORTED_CHIP;
+     }
+ 
+@@ -291,7 +291,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+         // Adreno 750 (a7xx_gen3) keeps early preambles enabled by default; allow opt-out via
+         // NM_AIR_DISABLE_EARLY_PREAMBLE=1 for A/B debugging.
+         ctx->dev_info.props.has_early_preamble = !early_preamble_disabled();
+-    } else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&
++    } else if ((chip_id == NM_AIR_CHIP_ADRENO_740 || chip_id == NM_AIR_CHIP_ADRENO_732) &&
+                (!a740_early_preamble_enabled() || early_preamble_disabled())) {
+         // On Adreno 740 (a7xx_gen2), keep standard wave-0 preambles (`has_early_preamble = false`)
+         // unless opted in via NM_AIR_A740_EARLY_PREAMBLE=1 (HW-VSC culled draws trigger the A740
+@@ -312,7 +312,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+     // immediates while leaving VS driver params unchanged (ir3_nir_lower_driver_params_to_ubo.c:88).
+     if (!preamble_consts_disabled() &&
+         (chip_id == NM_AIR_CHIP_ADRENO_750 ||
+-         (chip_id == NM_AIR_CHIP_ADRENO_740 && a740_preamble_consts_enabled()))) {
++         ((chip_id == NM_AIR_CHIP_ADRENO_740 || chip_id == NM_AIR_CHIP_ADRENO_732) && a740_preamble_consts_enabled()))) {
+         ctx->dev_info_gfx.props.load_shader_consts_via_preamble = true;
+     }
+     struct ir3_compiler_options opts{};
+@@ -614,7 +614,8 @@ const char *nm_air_compiler_revision(void) {
+             return e && e[0] != '\0' && e[0] != '0';
+         };
+         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
+-        std::string tag = "air-to-nir-v121-tpcap" + std::to_string(fstpcap) +
++        // v122: invalidate caches produced before atomic loads/stores were made coherent/volatile.
++        std::string tag = "air-to-nir-v122-tpcap" + std::to_string(fstpcap) +
+                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
+                           "w4i" + std::to_string(w128_w4i);
+         if (force_fine_deriv) tag += "-finederiv";
+@@ -691,6 +692,8 @@ const char *nm_air_compiler_revision(void) {
+         if (early_preamble_disabled()) tag += "-noep";
+         if (a740_early_preamble_enabled() && !early_preamble_disabled()) tag += "-a740ep";
+         if (a740_preamble_consts_enabled() && !no_pre) tag += "-a740pre";
++        const char *gopt = std::getenv("NM_AIR_PREAMBLE_GLOBAL_OPT");
++        if (gopt && gopt[0] == '1' && gopt[1] == '\0') tag += "-ldgpre";
+         const size_t pos = base.find("-a750r3");
+         return (pos != std::string::npos) ? (tag + base.substr(pos)) : (tag + "-" + base);
+     }();
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index a9f979b..a1137c0 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -142,11 +142,18 @@ bool block_is_inside_any_loop(const nir_block *blk) {
+ }
+ 
+ void mark_readonly_global_loads(nir_shader *nir) {
+-    static const bool s_enable = []() {
++    // Raw 64-bit load_global (`ldg`) has no hardware bounds check: hoisting it into `shps..shpe`
++    // via `nir_opt_preamble` (gated by ACCESS_CAN_REORDER) or `ir3_nir_lower_const_global_loads`
++    // (`ldg.k`, gated by ACCESS_NON_WRITEABLE | ACCESS_CAN_SPECULATE) runs unconditionally before
++    // per-lane `kill`/discard and null-pointer guards on Tier-2 argument-buffer pointers, causing
++    // SMMU translation faults (e.g. VFX particle lighting `globals + 16`).
++    // Keep read-only global loads marked ACCESS_NON_WRITEABLE by default without ACCESS_CAN_REORDER
++    // or ACCESS_CAN_SPECULATE; allow opt-in ACCESS_CAN_REORDER only when explicitly requested via
++    // NM_AIR_PREAMBLE_GLOBAL_OPT=1 (still never ACCESS_CAN_SPECULATE).
++    static const bool s_allow_preamble_hoist = []() {
+         const char *e = std::getenv("NM_AIR_PREAMBLE_GLOBAL_OPT");
+-        return !e || !e[0] || e[0] != '0';
++        return e && e[0] == '1' && e[1] == '\0';
+     }();
+-    if (!s_enable) return;
+     static const bool s_per_slot = []() {
+         const char *e = std::getenv("NM_AIR_RO_GLOBAL_PER_SLOT");
+         return e && e[0] == '1';
+@@ -216,14 +223,13 @@ void mark_readonly_global_loads(nir_shader *nir) {
+ 
+     const bool can_per_slot = s_per_slot && !has_device_barrier && !has_unknown_write;
+     nir_foreach_function_impl (impl, nir) {
+-        nir_block *entry_block = nir_start_block(impl);
+         nir_foreach_block (block, impl) {
+-            const bool is_entry = (block == entry_block);
+             nir_foreach_instr (instr, block) {
+                 if (instr->type != nir_instr_type_intrinsic) continue;
+                 nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                 if (intr->intrinsic == nir_intrinsic_load_global) {
+                     unsigned acc = static_cast<unsigned>(nir_intrinsic_access(intr));
++                    acc &= ~static_cast<unsigned>(ACCESS_CAN_SPECULATE);
+                     bool mark_ro = !has_global_write;
+                     if (!mark_ro && can_per_slot) {
+                         uint32_t va_slot = 0u;
+@@ -234,12 +240,14 @@ void mark_readonly_global_loads(nir_shader *nir) {
+                         }
+                     }
+                     if (mark_ro) {
+-                        acc |= ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
+-                    }
+-                    if (is_entry &&
+-                        (acc & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) ==
+-                            (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) {
+-                        acc |= ACCESS_CAN_SPECULATE;
++                        acc |= ACCESS_NON_WRITEABLE;
++                        if (s_allow_preamble_hoist) {
++                            acc |= ACCESS_CAN_REORDER;
++                        } else {
++                            acc &= ~static_cast<unsigned>(ACCESS_CAN_REORDER);
++                        }
++                    } else if (!s_allow_preamble_hoist) {
++                        acc &= ~static_cast<unsigned>(ACCESS_CAN_REORDER);
+                     }
+                     nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(acc));
+                 }
+@@ -1191,7 +1199,11 @@ void hoist_uniform_if_const_loads(nir_shader *nir, bool aggressive, uint32_t max
+ // BEFORE cloning pre_global_ir3_nir so BOTH lower_global_to_ir3_base_offset AND the
+ // zero-spill fallback retain full CONST_SPEC=2 preamble hoisting into c[].
+ void mark_speculatable_global_const_loads(nir_shader *nir) {
+-    if (legacy_v34_mode()) return;
++    static const bool s_allow_preamble_hoist = []() {
++        const char *e = std::getenv("NM_AIR_PREAMBLE_GLOBAL_OPT");
++        return e && e[0] == '1' && e[1] == '\0';
++    }();
++    if (legacy_v34_mode() || !s_allow_preamble_hoist) return;
+ 
+     auto is_u32_ext = [](nir_def *d) -> bool {
+         if (!d || d->bit_size != 64u || d->num_components != 1u) return false;
+@@ -5950,6 +5962,59 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
+         }
+     };
+ 
++    auto ir3_nir_cap_icache_loop_unroll = [](nir_shader *sh) {
++        static const int sCap = []() {
++            const char *e = std::getenv("NM_AIR_ICACHE_UNROLL_CAP");
++            return (e && e[0] != '\0') ? std::max(0, std::atoi(e)) : 0;
++        }();
++        if (sCap <= 0) return;
++        static const int sMinTotal = []() {
++            const char *e = std::getenv("NM_AIR_ICACHE_UNROLL_MIN_TOTAL");
++            return (e && e[0] != '\0') ? std::max(0, std::atoi(e)) : 900;
++        }();
++        nir_foreach_function_impl (impl, sh) {
++            unsigned total_insns = 0u;
++            nir_foreach_block (blk, impl) {
++                total_insns += exec_list_length(&blk->instr_list);
++            }
++            if (static_cast<int>(total_insns) < sMinTotal) continue;
++            auto count_cf = [](auto &self, struct exec_list *cf_list) -> unsigned {
++                unsigned n = 0u;
++                foreach_list_typed (nir_cf_node, node, node, cf_list) {
++                    if (node->type == nir_cf_node_block) {
++                        n += exec_list_length(&nir_cf_node_as_block(node)->instr_list);
++                    } else if (node->type == nir_cf_node_if) {
++                        nir_if *nif = nir_cf_node_as_if(node);
++                        n += self(self, &nif->then_list) + self(self, &nif->else_list);
++                    } else if (node->type == nir_cf_node_loop) {
++                        nir_loop *nl = nir_cf_node_as_loop(node);
++                        n += self(self, &nl->body);
++                    }
++                }
++                return n;
++            };
++            auto cap_loops = [&](auto &self, struct exec_list *cf_list) -> void {
++                foreach_list_typed (nir_cf_node, node, node, cf_list) {
++                    if (node->type == nir_cf_node_if) {
++                        nir_if *nif = nir_cf_node_as_if(node);
++                        self(self, &nif->then_list);
++                        self(self, &nif->else_list);
++                    } else if (node->type == nir_cf_node_loop) {
++                        nir_loop *nl = nir_cf_node_as_loop(node);
++                        self(self, &nl->body);
++                        if (!(nl->control & nir_loop_control_dont_unroll)) {
++                            unsigned body_insns = count_cf(count_cf, &nl->body);
++                            if (static_cast<int>(body_insns) > sCap) {
++                                nl->control = nir_loop_control_dont_unroll;
++                            }
++                        }
++                    }
++                }
++            };
++            cap_loops(cap_loops, &impl->body);
++        }
++    };
++
+     static const bool sDisableTogglePhiLoop = []() {
+         const char *e = std::getenv("NM_AIR_NO_TOGGLE_PHI_LOOP");
+         return e && e[0] != '\0' && e[0] != '0';
+@@ -12653,6 +12718,15 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         }
+     }
+ 
++    if ((entry.stage == AirStage::Vertex || entry.stage == AirStage::Fragment) &&
++        v->constlen > 252u && !key.safe_constlen) {
++        key.safe_constlen = 1;
++        struct ir3_shader_variant *v_safe_cl =
++            ir3_shader_get_variant(shader, &key, want_binning, opts.capture_disasm, nullptr, nullptr);
++        if (v_safe_cl && v_safe_cl->bin && v_safe_cl->info.size > 0 && v_safe_cl->info.sizedwords > 0) {
++            v = v_safe_cl;
++        }
++    }
+     res.ir3_bytes.resize(v->info.size);
+     std::memcpy(res.ir3_bytes.data(), v->bin, v->info.size);
+ 
+diff --git a/cpp/air-to-nir/tests/test_air_v6_unit.cpp b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+index e284288..72355a6 100644
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -5797,10 +5797,10 @@ bool test_v24_mtlb_v22_without_mdsz() {
+ }
+ 
+ static bool test_pr71_v34_undef_phi_cycles(ir3_compiler *ir3) {
+-    // 1. Verify current v115 AIR cache revision string prefix (A740 & A750).
++    // 1. Verify current v122 AIR cache revision string prefix (A740 & A750).
+     const char *rev = nm_air_compiler_revision();
+-    if (!rev || std::strncmp(rev, "air-to-nir-v116-", 16) != 0) {
+-        std::fprintf(stderr, "[FAIL] pr71 expected air-to-nir-v116-* revision, got '%s'\n", rev ? rev : "<null>");
++    if (!rev || std::strncmp(rev, "air-to-nir-v122-", 16) != 0) {
++        std::fprintf(stderr, "[FAIL] pr71 expected air-to-nir-v122-* revision, got '%s'\n", rev ? rev : "<null>");
+         return false;
+     }
+ 
+@@ -7793,6 +7793,318 @@ static bool test_v118_fp16_ftz_div_widening(ir3_compiler *ir3) {
+     return true;
+ }
+ 
++static bool test_v36_tier2_load_global_no_preamble_hoist(ir3_compiler *ir3) {
++    // Compiler revision MUST be >= v122 so
++    // stale on-disk .nmir3 caches (with hoisted preamble ldg) are automatically invalidated.
++    const char *rev = nm_air_compiler_revision();
++    if (!rev || std::strncmp(rev, "air-to-nir-v122-", 16) != 0) {
++        std::fprintf(stderr, "[FAIL] v122 expected air-to-nir-v122-* revision, got '%s'\n",
++                     rev ? rev : "<null>");
++        return false;
++    }
++
++    // Part 1: Entry-block read-only load_global through BOTH `constant` (as=2) and `device` (as=1)
++    // pointers loaded from a Tier-2 argument buffer. Neither `ldg` nor `ldg.k` may be hoisted into
++    // `shps..shpe` preamble (raw 64-bit global pointers have no hardware bounds check and may be
++    // NULL on inactive/killed draws).
++    {
++        ModBuilder mb;
++        const uint32_t ti32 = mb.t_int(32);
++        const uint32_t tf32 = mb.t_float();
++        const uint32_t tv4f = mb.t_vec(tf32, 4);
++        const uint32_t tp_c = mb.t_ptr(tv4f, 2);
++        const uint32_t tp_d = mb.t_ptr(tv4f, 1);
++        const uint32_t ts_ab = mb.t_struct({tp_c, tp_d}, "Tier2RoGlobals");
++        const uint32_t tp_ab = mb.t_ptr(ts_ab, 2);
++        const uint32_t tp_c_in_ab = mb.t_ptr(tp_c, 2);
++        const uint32_t tp_d_in_ab = mb.t_ptr(tp_d, 2);
++        const uint32_t main_t = mb.t_fn(tv4f, {tp_ab, tv4f});
++        const uint32_t fidx = mb.add_func("v36_tier2_entry_ldg_no_preamble_fs", main_t, false);
++        const uint32_t c0 = mb.add_const_int(ti32, 0);
++        const uint32_t c1 = mb.add_const_int(ti32, 1);
++
++        mb.begin_func_body(fidx, 1);
++        const auto &args = mb.mod.functions[fidx].arg_value_ids;
++
++        AirInst g0{}; g0.kind = InstKind::Gep; g0.type_id = tp_c_in_ab; g0.aux_type_id = ts_ab; g0.operands = {args[0], c0, c0};
++        const uint32_t p0_slot = mb.emit(fidx, 0, g0);
++        AirInst l0{}; l0.kind = InstKind::Load; l0.type_id = tp_c; l0.operands = {p0_slot}; l0.alignment = 8;
++        const uint32_t ptr_c = mb.emit(fidx, 0, l0);
++
++        AirInst g1{}; g1.kind = InstKind::Gep; g1.type_id = tp_d_in_ab; g1.aux_type_id = ts_ab; g1.operands = {args[0], c0, c1};
++        const uint32_t p1_slot = mb.emit(fidx, 0, g1);
++        AirInst l1{}; l1.kind = InstKind::Load; l1.type_id = tp_d; l1.operands = {p1_slot}; l1.alignment = 8;
++        const uint32_t ptr_d = mb.emit(fidx, 0, l1);
++
++        AirInst gc{}; gc.kind = InstKind::Gep; gc.type_id = tp_c; gc.aux_type_id = tv4f; gc.operands = {ptr_c, c0};
++        const uint32_t vc_ptr = mb.emit(fidx, 0, gc);
++        AirInst ldc{}; ldc.kind = InstKind::Load; ldc.type_id = tv4f; ldc.operands = {vc_ptr}; ldc.alignment = 16;
++        const uint32_t vc = mb.emit(fidx, 0, ldc);
++
++        AirInst gd{}; gd.kind = InstKind::Gep; gd.type_id = tp_d; gd.aux_type_id = tv4f; gd.operands = {ptr_d, c0};
++        const uint32_t vd_ptr = mb.emit(fidx, 0, gd);
++        AirInst ldd{}; ldd.kind = InstKind::Load; ldd.type_id = tv4f; ldd.operands = {vd_ptr}; ldd.alignment = 16;
++        const uint32_t vd = mb.emit(fidx, 0, ldd);
++
++        // Uniform arithmetic on loaded globals (high-value preamble candidate if reorderable!)
++        AirInst m0{}; m0.kind = InstKind::BinOp; m0.type_id = tv4f; m0.opcode = 2; m0.operands = {vc, vd};
++        const uint32_t prod = mb.emit(fidx, 0, m0);
++        AirInst a0{}; a0.kind = InstKind::BinOp; a0.type_id = tv4f; a0.opcode = 0; a0.operands = {prod, vc};
++        const uint32_t uval = mb.emit(fidx, 0, a0);
++        AirInst out{}; out.kind = InstKind::BinOp; out.type_id = tv4f; out.opcode = 0; out.operands = {uval, args[1]};
++        const uint32_t final_v = mb.emit(fidx, 0, out);
++        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f; ret.operands = {final_v};
++        mb.emit(fidx, 0, ret, false);
++
++        AirArgMeta ab{};
++        ab.arg_index = 0;
++        ab.kind = AirArgKind::ArgumentBuffer;
++        ab.location_index = 0;
++        ab.has_location_index = true;
++        ab.address_space = 2;
++        ab.access = NM_AIR_ACCESS_READ;
++        ab.arg_name = "globals";
++        AirArgBufField f0{}; f0.byte_offset = 0; f0.byte_size = 8; f0.location_index = 0; f0.kind = AirArgKind::Buffer;
++        f0.address_space = 2; f0.access = NM_AIR_ACCESS_READ; f0.field_name = "const_lights";
++        AirArgBufField f1{}; f1.byte_offset = 8; f1.byte_size = 8; f1.location_index = 1; f1.kind = AirArgKind::Buffer;
++        f1.address_space = 1; f1.access = NM_AIR_ACCESS_READ; f1.field_name = "dev_lights";
++        ab.argbuf_fields = {f0, f1};
++
++        AirArgMeta fin{};
++        fin.arg_index = 1;
++        fin.kind = AirArgKind::FragmentInput;
++        fin.interp = AirInterpMode::Smooth;
++        fin.stage_io_tag = "user(c)";
++
++        AirEntryPointMeta ep{};
++        ep.stage = AirStage::Fragment;
++        ep.func_val_id = mb.mod.functions[fidx].value_id;
++        ep.func_name = "v36_tier2_entry_ldg_no_preamble_fs";
++        ep.inputs = {ab, fin};
++        AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0; o0.type_name = "float4";
++        ep.outputs = {o0};
++
++        LoweringOptions opts{};
++        opts.tier2_argbuf = true;
++        // Keep fs_desc_set_1=false so 1-level static argbuf fields stay on the raw 64-bit
++        // load_global path instead of being promoted to UBO descriptors by PR #78.
++        opts.fs_desc_set_1 = false;
++        opts.capture_nir = true;
++        opts.capture_disasm = true;
++        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
++        uint32_t pre_ldg = 0u, pre_ldgk = 0u, main_ldg = 0u;
++        count_preamble_ldg_in_disasm(res.disasm_text, pre_ldg, pre_ldgk, main_ldg);
++        bool bad_nir_access = false;
++        size_t p = 0;
++        while ((p = res.nir_text.find("@load_global", p)) != std::string::npos) {
++            size_t eol = res.nir_text.find('\n', p);
++            const std::string ln = res.nir_text.substr(p, eol == std::string::npos ? std::string::npos : eol - p);
++            if (ln.find("reorderable") != std::string::npos || ln.find("speculatable") != std::string::npos) {
++                bad_nir_access = true;
++                break;
++            }
++            p += 12;
++        }
++        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() || bad_nir_access ||
++            pre_ldg != 0u || pre_ldgk != 0u || main_ldg < 2u) {
++            std::fprintf(stderr,
++                         "[FAIL] v36 entry-block load_global hoisted! st=%d bad_nir=%d pre_ldg=%u pre_ldgk=%u main_ldg=%u\nNIR:\n%s\nIR3:\n%s\n",
++                         res.status, (int)bad_nir_access, pre_ldg, pre_ldgk, main_ldg,
++                         res.nir_text.c_str(), res.disasm_text.c_str());
++            return false;
++        }
++    }
++
++    // Part 2: Guarded `if (ptr != nullptr)` load_global from a Tier-2 argument buffer must NEVER
++    // hoist `ldg` into `shps..shpe`.
++    {
++        ModBuilder mb;
++        const uint32_t ti1 = mb.t_int(1);
++        const uint32_t ti32 = mb.t_int(32);
++        const uint32_t tf32 = mb.t_float();
++        const uint32_t tv4f = mb.t_vec(tf32, 4);
++        const uint32_t tp_c = mb.t_ptr(tv4f, 2);
++        const uint32_t ts_ab = mb.t_struct({tp_c}, "Tier2GuardedAb");
++        const uint32_t tp_ab = mb.t_ptr(ts_ab, 2);
++        const uint32_t tp_c_in_ab = mb.t_ptr(tp_c, 2);
++        const uint32_t main_t = mb.t_fn(tv4f, {tp_ab, tv4f});
++        const uint32_t fidx = mb.add_func("v36_tier2_guarded_ldg_no_preamble_fs", main_t, false);
++        const uint32_t c0 = mb.add_const_int(ti32, 0);
++        const uint32_t cnull = mb.add_const_null(tp_c);
++
++        mb.begin_func_body(fidx, 4);
++        const auto &args = mb.mod.functions[fidx].arg_value_ids;
++
++        // BB0: ptr = ab->field0; cond = (ptr != null); br cond ? BB1 : BB2
++        AirInst g0{}; g0.kind = InstKind::Gep; g0.type_id = tp_c_in_ab; g0.aux_type_id = ts_ab; g0.operands = {args[0], c0, c0};
++        const uint32_t p0_slot = mb.emit(fidx, 0, g0);
++        AirInst l0{}; l0.kind = InstKind::Load; l0.type_id = tp_c; l0.operands = {p0_slot}; l0.alignment = 8;
++        const uint32_t ptr_c = mb.emit(fidx, 0, l0);
++        AirInst cmp{}; cmp.kind = InstKind::Cmp; cmp.type_id = ti1; cmp.opcode = 33u; /* ICMP_NE */ cmp.operands = {ptr_c, cnull};
++        const uint32_t cond = mb.emit(fidx, 0, cmp);
++        AirInst br0{}; br0.kind = InstKind::Br; br0.br_is_cond = true; br0.br_cond_val = cond; br0.br_true_bb = 1u; br0.br_false_bb = 2u;
++        mb.emit(fidx, 0, br0, false);
++
++        // BB1 (non-null): v = ptr_c[0]; br BB3
++        AirInst gc{}; gc.kind = InstKind::Gep; gc.type_id = tp_c; gc.aux_type_id = tv4f; gc.operands = {ptr_c, c0};
++        const uint32_t vc_ptr = mb.emit(fidx, 1, gc);
++        AirInst ldc{}; ldc.kind = InstKind::Load; ldc.type_id = tv4f; ldc.operands = {vc_ptr}; ldc.alignment = 16;
++        const uint32_t vc = mb.emit(fidx, 1, ldc);
++        AirInst br1{}; br1.kind = InstKind::Br; br1.br_is_cond = false; br1.br_true_bb = 3u;
++        mb.emit(fidx, 1, br1, false);
++
++        // BB2 (null): br BB3
++        AirInst br2{}; br2.kind = InstKind::Br; br2.br_is_cond = false; br2.br_true_bb = 3u;
++        mb.emit(fidx, 2, br2, false);
++
++        // BB3: phi [vc, BB1], [args[1], BB2]; ret
++        AirInst phi{}; phi.kind = InstKind::Phi; phi.type_id = tv4f; phi.phi = {{vc, 1u}, {args[1], 2u}};
++        const uint32_t res_v = mb.emit(fidx, 3, phi);
++        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f; ret.operands = {res_v};
++        mb.emit(fidx, 3, ret, false);
++
++        AirArgMeta ab{};
++        ab.arg_index = 0;
++        ab.kind = AirArgKind::ArgumentBuffer;
++        ab.location_index = 0;
++        ab.has_location_index = true;
++        ab.address_space = 2;
++        ab.access = NM_AIR_ACCESS_READ;
++        ab.arg_name = "globals";
++        AirArgBufField f0{}; f0.byte_offset = 0; f0.byte_size = 8; f0.location_index = 0; f0.kind = AirArgKind::Buffer;
++        f0.address_space = 2; f0.access = NM_AIR_ACCESS_READ; f0.field_name = "lights";
++        ab.argbuf_fields = {f0};
++
++        AirArgMeta fin{};
++        fin.arg_index = 1;
++        fin.kind = AirArgKind::FragmentInput;
++        fin.interp = AirInterpMode::Smooth;
++        fin.stage_io_tag = "user(c)";
++
++        AirEntryPointMeta ep{};
++        ep.stage = AirStage::Fragment;
++        ep.func_val_id = mb.mod.functions[fidx].value_id;
++        ep.func_name = "v36_tier2_guarded_ldg_no_preamble_fs";
++        ep.inputs = {ab, fin};
++        AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0; o0.type_name = "float4";
++        ep.outputs = {o0};
++
++        LoweringOptions opts{};
++        opts.tier2_argbuf = true;
++        // Keep fs_desc_set_1=false so 1-level static argbuf fields stay on the raw 64-bit
++        // load_global path instead of being promoted to UBO descriptors by PR #78.
++        opts.fs_desc_set_1 = false;
++        opts.capture_nir = true;
++        opts.capture_disasm = true;
++        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
++        uint32_t pre_ldg = 0u, pre_ldgk = 0u, main_ldg = 0u;
++        count_preamble_ldg_in_disasm(res.disasm_text, pre_ldg, pre_ldgk, main_ldg);
++        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
++            pre_ldg != 0u || pre_ldgk != 0u || main_ldg < 1u) {
++            std::fprintf(stderr,
++                         "[FAIL] v36 guarded load_global hoisted! st=%d pre_ldg=%u pre_ldgk=%u main_ldg=%u\nIR3:\n%s\n",
++                         res.status, pre_ldg, pre_ldgk, main_ldg, res.disasm_text.c_str());
++            return false;
++        }
++    }
++
++    // Part 3: Real VFX.framework particle lighting shaders (when present on macOS host):
++    // prove 0 `ldg` / `ldg.k` inside `shps..shpe` preamble on particle_quad_frag, particle_surface_frag, pbr_fragment.
++    const char *vfx_env = std::getenv("NM_TEST_VFX_METALLIB");
++    const char *vfx_path = (vfx_env && vfx_env[0] != '\0')
++        ? vfx_env
++        : "/System/Library/PrivateFrameworks/VFX.framework/Versions/A/Resources/default.metallib";
++    std::ifstream ifs(vfx_path, std::ios::binary | std::ios::ate);
++    if (ifs.is_open() && ifs.good()) {
++        const auto sz = ifs.tellg();
++        if (sz > 0) {
++            std::vector<uint8_t> blob(static_cast<size_t>(sz));
++            ifs.seekg(0);
++            if (ifs.read(reinterpret_cast<char *>(blob.data()), sz)) {
++                MtlbArchive arc;
++                std::string perr;
++                if (!parse_mtlb(blob.data(), blob.size(), false, arc, perr)) {
++                    std::fprintf(stderr, "[FAIL] v36 VFX parse_mtlb failed: %s\n", perr.c_str());
++                    return false;
++                }
++                NmAirCompiler *comp = nullptr;
++                if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &comp) != NM_AIR_OK || !comp) {
++                    std::fprintf(stderr, "[FAIL] v36 nm_air_compiler_create(A740) failed\n");
++                    return false;
++                }
++                auto verify_vfx_no_preamble_ldg = [&](const char *fn_name, bool enable_lighting_bools) -> bool {
++                    const MtlbFunctionEntry *fent = nullptr;
++                    for (const auto &fe : arc.functions) {
++                        if (fe.name == fn_name && fe.has_bitcode) { fent = &fe; break; }
++                    }
++                    if (!fent) return true;
++                    AirModule mod;
++                    std::string err;
++                    if (!parse_air_bitcode(fent->bitcode_ptr, fent->bitcode_size, mod, err) ||
++                        !parse_air_metadata(mod, err) || mod.entries.empty()) {
++                        return false;
++                    }
++                    std::vector<NmAirFuncConstValue> fcs;
++                    std::unordered_map<uint32_t, bool> seen;
++                    for (const auto &fc : mod.func_constants) {
++                        if (!seen.emplace(fc.index, true).second) continue;
++                        NmAirFuncConstValue v{};
++                        v.index = fc.index;
++                        v.type = encode_air_fc_type_str(fc.type_name);
++                        v.size = 16u;
++                        if (enable_lighting_bools && fc.type_name == "bool" &&
++                            (fc.user_name.find("light") != std::string::npos ||
++                             fc.user_name.find("Light") != std::string::npos ||
++                             fc.user_name.find("particle") != std::string::npos ||
++                             fc.user_name.find("shadow") != std::string::npos ||
++                             fc.user_name.find("use_") != std::string::npos ||
++                             fc.user_name.find("has_") != std::string::npos)) {
++                            v.data[0] = 1u;
++                        }
++                        fcs.push_back(v);
++                    }
++                    NmAirCompileRequest req{};
++                    req.metallib_bytes = blob.data();
++                    req.metallib_size = blob.size();
++                    req.function_name = fn_name;
++                    req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_SINGLE_SAMPLE |
++                                NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_FS_DESC_SET_1 | NM_AIR_FLAG_CAPTURE_DISASM;
++                    req.func_constants = fcs.empty() ? nullptr : fcs.data();
++                    req.func_constant_count = static_cast<uint32_t>(fcs.size());
++                    NmAirCompiledShader sh{};
++                    const NmAirStatus st = nm_air_compile(comp, &req, &sh);
++                    bool ok = (st == NM_AIR_OK && sh.ir3_byte_count > 0u && sh.disasm_utf8 != nullptr);
++                    uint32_t pre_ldg = 0u, pre_ldgk = 0u, main_ldg = 0u;
++                    if (ok) {
++                        count_preamble_ldg_in_disasm(std::string(sh.disasm_utf8), pre_ldg, pre_ldgk, main_ldg);
++                        if (pre_ldg != 0u || pre_ldgk != 0u || main_ldg == 0u) {
++                            ok = false;
++                        }
++                    }
++                    if (!ok) {
++                        std::fprintf(stderr,
++                                     "[FAIL] v36 real VFX %s (light=%d): st=%d pre_ldg=%u pre_ldgk=%u main_ldg=%u err=%s\n",
++                                     fn_name, (int)enable_lighting_bools, (int)st, pre_ldg, pre_ldgk, main_ldg,
++                                     sh.error_detail_utf8 ? sh.error_detail_utf8 : "<none>");
++                    }
++                    nm_air_shader_free(&sh);
++                    return ok;
++                };
++                const bool real_ok =
++                    verify_vfx_no_preamble_ldg("particle_quad_frag", true) &&
++                    verify_vfx_no_preamble_ldg("particle_surface_frag", false) &&
++                    verify_vfx_no_preamble_ldg("pbr_fragment", false);
++                nm_air_compiler_destroy(comp);
++                if (!real_ok) return false;
++                std::printf("[PASS] v36 tier2 load_global no-preamble-hoist (synthetic entry+guarded + real VFX particle_quad_frag/particle_surface_frag/pbr_fragment: 0 preamble ldg/ldg.k)\n");
++                return true;
++            }
++        }
++    }
++    std::printf("[PASS] v36 tier2 load_global no-preamble-hoist (synthetic entry+guarded green; VFX metallib not present)\n");
++    return true;
++}
++
+ int main() {
+ #ifndef NM_AIR_HAS_MESA
+     int failures = 0;
+@@ -8143,6 +8455,7 @@ int main() {
+     if (!test_v119_metallib_list_functions_long_names()) ++failures;
+     if (!test_v39_tier2_bindless_slot_bounds_clamp(ir3)) ++failures;
+     if (!test_v118_fp16_ftz_div_widening(ir3)) ++failures;
++    if (!test_v36_tier2_load_global_no_preamble_hoist(ir3)) ++failures;
+ 
+     glsl_type_singleton_decref();
+     ir3_compiler_destroy(ir3);
+diff --git a/cpp/pm4-a740/include/pm4_a740/gmem_a740.h b/cpp/pm4-a740/include/pm4_a740/gmem_a740.h
+index dfcd3af..5b82611 100644
+--- a/cpp/pm4-a740/include/pm4_a740/gmem_a740.h
++++ b/cpp/pm4-a740/include/pm4_a740/gmem_a740.h
+@@ -18,6 +18,9 @@
+ extern "C" {
+ #endif
+ 
++#define NM_A732_SYSMEM_COLOR_CCU_OFFSET (UINT32_C(3) * UINT32_C(256) * UINT32_C(1024))
++#define NM_A732_GMEM_COLOR_CCU_OFFSET   (NM_ADRENO732_GMEM_BYTES - UINT32_C(3) * UINT32_C(8192))
++#define NM_A732_GMEM_USABLE_BYTES       NM_A732_GMEM_COLOR_CCU_OFFSET
+ #define NM_A740_GMEM_TOTAL_BYTES        UINT32_C(0x00300000) /* 3 MiB */
+ #define NM_A740_GMEM_COLOR_CCU_OFFSET   UINT32_C(0x002F4000) /* 3 MiB - 6 * 8 KiB */
+ #define NM_A740_GMEM_USABLE_BYTES       UINT32_C(0x002F4000)
+@@ -33,6 +36,14 @@ extern "C" {
+ #define NM_A750_GMEM_USABLE_BYTES       UINT32_C(0x002AC000)
+ #define NM_A750_SYSMEM_VPC_ATTR_SIZE    UINT32_C(0x00020000)
+ #define NM_A750_SYSMEM_VPC_ATTR_OFFSET  UINT32_C(0x001E0000)
++static inline uint32_t nm_adreno_gmem_color_ccu_offset(uint32_t chip_id) {
++    switch (chip_id) {
++        case NM_ADRENO732_CHIP_ID: return NM_A732_GMEM_COLOR_CCU_OFFSET;
++        case NM_ADRENO740_CHIP_ID: return NM_A740_GMEM_COLOR_CCU_OFFSET;
++        case NM_ADRENO750_CHIP_ID: return NM_A750_GMEM_COLOR_CCU_OFFSET;
++        default: return NM_A740_GMEM_COLOR_CCU_OFFSET;
++    }
++}
+ #define NM_A740_TILE_ALIGN_W            UINT32_C(96)
+ #define NM_A740_TILE_ALIGN_H            UINT32_C(32)
+ #define NM_A740_TILE_MAX_W              UINT32_C(2016)
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index ad89251..2a13c5f 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -658,6 +658,7 @@ public:
+     // (Mesa tu_cmd_buffer.cc:5908-5960, 6182-6215): WFI + CACHE_INVALIDATE7 + WFI
+     // (zero CCU_CLEAN_COLOR, zero DDR flush).
+     NmEmitStatus emit_a740_gmem_fb_fetch_barrier();
++    [[nodiscard]] uint32_t sysmem_color_ccu_offset() const;
+ 
+     // A740 final-segment end-of-submit sync (pairs with NativeAdrenoRing::emitFramedFence which
+     // already executes CCU_INVALIDATE_DEPTH + CCU_INVALIDATE_COLOR + BV/BR CACHE_CLEAN + IRQ):
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 508cc25..2ed58b0 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -4385,7 +4385,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 // memoryless/transient color attachment run faster in SYSMEM + 3 MiB CCU
+                                 // than replaying across 5..30+ GMEM tiles (closes R5 barrier-hoist gap).
+                                 const bool a740_high_tile_color_early =
+-                                    limits.chip_id == NM_ADRENO740_CHIP_ID &&
++                                    (limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO732_CHIP_ID) &&
+                                     !has_scissor_cmd && (plan.total_tiles > 4u) &&
+                                     (early_draw_count >= 1u) &&
+                                     any_persistent_color && !has_transient_color &&
+@@ -4497,6 +4497,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             gmem_lrz_tile_ok &&
+                             limits.lrz_tracker &&
+                             limits.lrz_tracker->slot_bytes >= 0x2000u &&
++                            rp.render_width >= 16u &&
++                            rp.render_height >= 16u &&
+                             rp.has_depth_stencil &&
+                             rp.depth_stencil.va != 0ULL &&
+                             rp.depth_stencil.pixel_format != NM_FMT_STENCIL8) {
+@@ -6050,7 +6052,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         const uint32_t post_color_tile_limit =
+                             a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr) ? 1u : 4u;
+                         const bool a740_high_tile_color_demote =
+-                            limits.chip_id == NM_ADRENO740_CHIP_ID &&
++                            (limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO732_CHIP_ID) &&
+                             !post_a740_gmem_clear_ubwc &&
+                             !a740_vsc_promote_ok &&
+                             !preferGmem1x &&
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+index 54bd9d0..73e070e 100644
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -1528,8 +1528,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
+     }
+     const uint32_t tile_align_h = NM_A740_TILE_ALIGN_H;
+     const uint32_t gmem_align = (1u << block_align_shift) * tile_align_w * tile_align_h;
+-    const uint32_t usable_gmem_bytes =
+-        (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES : NM_A740_GMEM_USABLE_BYTES;
++    const uint32_t usable_gmem_bytes = nm_adreno_gmem_color_ccu_offset(chip_id);
+     uint32_t gmem_blocks = usable_gmem_bytes / gmem_align;
+ 
+     uint32_t rem_cpp = cpp_total;
+@@ -1759,8 +1758,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+ 
+         // Bit-exact A740 (0x2F4000) / A750 (0x2AC000, below 6*0xC000 VPC attr buf @ 0x2B8000) GMEM CCU carveout.
+         // Mesa Turnip (tu_cmd_buffer.cc:671,1564-1565,3566-3567) emits RB_CCU_CACHE_CNTL on BR only.
+-        const uint32_t gmem_ccu_offset =
+-            writer.is_a750() ? NM_A750_GMEM_COLOR_CCU_OFFSET : NM_A740_GMEM_COLOR_CCU_OFFSET;
++        const uint32_t gmem_ccu_offset = nm_adreno_gmem_color_ccu_offset(writer.chip_id());
+         const auto ccu_cache = RB_CCU_CACHE_CNTL(
+             A7XX,
+             .depth_offset_hi = 0,
+@@ -3626,7 +3624,7 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
+         .depth_cache_size = CCU_CACHE_SIZE_FULL,
+         .depth_offset = 0,
+         .color_cache_size = CCU_CACHE_SIZE_FULL,
+-        .color_offset = 0x180000u,
++        .color_offset = writer.sysmem_color_ccu_offset(),
+     );
+     const auto buf_sys = RB_BUFFER_CNTL(
+         A7XX,
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index 2fb8e6a..c703c7d 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -2395,6 +2395,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+     // 2. Adreno 740 (0x43050a01) / Adreno 750 (0x43051401) static non-context & magic registers
+     //    via PKT4 IMMEDIATELY after WFI (Mesa freedreno_devices.py FD740 / FD750 raw_magic_regs).
+     const bool a750 = is_a750();
++    const bool a732 = (chip_id() == NM_ADRENO732_CHIP_ID);
+     static const uint32_t sA750UcheWays = []() -> uint32_t {
+         const char *e = getenv("NM_A750_UCHE_CACHE_WAYS");
+         if (!e || !e[0]) return 0x00800000u; // Stock OPD2404 KGSL gen7_9_1 (1u << 23)
+@@ -2406,11 +2407,11 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+             .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
+             .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
+         ),
+-        UCHE_CACHE_WAYS(A7XX, .dword = a750 ? sA750UcheWays : 0x00040004u),
++        UCHE_CACHE_WAYS(A7XX, .dword = a750 ? sA750UcheWays : (a732 ? 0x00000000u : 0x00040004u)),
+         A6XX_TPL1_DBG_ECO_CNTL(.linear_mipmap_fallback_in_blocks = true, .dword = 0x11100000u),
+         // Preserve 0x000c0700 (TP_UBWC_FLAG_HINT | bit 19) on Adreno 750 so TPL1
+         // and BLIT_OP_SCALE match RB_CMP_DBG_ECO_CNTL bit 19 when decoding UBWC 4.0 flag buffers.
+-        A6XX_TPL1_DBG_ECO_CNTL1(.dword = a750 ? 0x000c0700u : 0x00000724u),
++        A6XX_TPL1_DBG_ECO_CNTL1(.dword = a750 ? 0x000c0700u : (a732 ? 0x00040724u : 0x00000724u)),
+         A6XX_SP_CHICKEN_BITS(.eolm_enable = true, .dword = a750 ? 0x10000400u : 0x10001400u),
+         SP_CHICKEN_BITS_1(A7XX, .dword = a750 ? 0x00400000u : 0x00400400u),
+         SP_CHICKEN_BITS_2(A7XX, .dword = a750 ? 0x00431800u : 0x00430800u),
+@@ -2428,7 +2429,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+         A6XX_SP_NC_MODE_CNTL_2(.dword = 0u),
+         A6XX_SP_PERFCTR_SHADER_MASK(.dword = 0x3fu),
+         GRAS_DBG_ECO_CNTL(A7XX, .dword = 0x00004800u),
+-        A6XX_RB_DBG_ECO_CNTL(.dword = a750 ? 0x00000001u : 0u),
++        A6XX_RB_DBG_ECO_CNTL(.dword = (a732 || a750) ? 0x00000001u : 0u),
+         A6XX_RB_RBP_CNTL(.dword = 0u),
+         RB_CCU_DBG_ECO_CNTL(A7XX, .dword = a750 ? 0x02082000u : 0x02080000u),
+         RB_UNKNOWN_8E09(A7XX, .dword = 0x7u),
+@@ -2667,6 +2668,10 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+     return NM_EMIT_OK;
+ }
+ 
++uint32_t IbWriter::sysmem_color_ccu_offset() const {
++    return chip_id() == NM_ADRENO732_CHIP_ID ? NM_A732_SYSMEM_COLOR_CCU_OFFSET : 0x180000u;
++}
++
+ NmEmitStatus IbWriter::emit_a750_vpc_attr_buf(bool gmem, bool already_both_threads) {
+     if (!is_a750()) {
+         return NM_EMIT_OK;
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 846f918..27788f3 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -1500,7 +1500,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         .depth_cache_size = CCU_CACHE_SIZE_FULL,
+         .depth_offset = 0,
+         .color_cache_size = CCU_CACHE_SIZE_FULL,
+-        .color_offset = 0x180000u,
++        .color_offset = writer.sysmem_color_ccu_offset(),
+     );
+     // All targets in SYSMEM (golden sub1:3077 RB_BUFFER_CNTL = 0x3ff).
+     const auto buf_cntl = RB_BUFFER_CNTL(
+@@ -4293,6 +4293,12 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+     if (w == 0u || h == 0u) {
+         return NM_EMIT_OK;
+     }
++    // A740 LRZ metadata is not useful for sub-16x16 mip views and the hardware path can
++    // hang while clearing the fast-clear state for those tiny depth surfaces. Keep the
++    // ordinary depth path for these views instead of emitting LRZ_CLEAR/enable.
++    if (w < 16u || h < 16u) {
++        return NM_EMIT_OK;
++    }
+     // Exact Mesa fdl6_lrz_layout_init<A7XX> & fdl6_lrz_get_fc_size<A7XX> (1x, 1 layer).
+     const uint32_t blk_w = (w + 7u) / 8u;
+     const uint32_t blk_h = (h + 7u) / 8u;
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index 1ea6563..42b4a7c 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -18113,6 +18113,90 @@ int main(int argc, char **argv) {
+         std::printf("PASS: nm_a740_pack_buffer_descriptor 573MB clamp (no HEIGHT bitfield wrap)\n");
+     }
+ 
++    // Regression test: Sub-16x16 depth surfaces must not allocate LRZ slots or emit LRZ_CLEAR
++    // in either GMEM or SYSMEM mode, while 16x16 depth surfaces still use LRZ normally.
++    {
++        const uint64_t as_gen = 997;
++        const uint32_t dims[][2] = {{16u, 16u}, {8u, 8u}, {16u, 8u}, {8u, 16u}};
++        for (uint32_t mode : {NM_RENDER_MODE_GMEM, NM_RENDER_MODE_SYSMEM}) {
++            NmPm4LrzTracker lrz{};
++            lrz.slot_bytes = 512u * 1024u;
++            for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
++                lrz.slots[si].lrz_buf_va =
++                    0x00000001B8000000ULL + static_cast<uint64_t>(si) * 512ULL * 1024ULL;
++            }
++            for (uint32_t di = 0u; di < 4u; ++di) {
++                const uint32_t lw = dims[di][0];
++                const uint32_t lh = dims[di][1];
++                NmA740Tiled63Layout d_t63{};
++                assert(nm_a740_compute_tiled63_layout(
++                           lw, lh, NM_FMT_DEPTH32_FLOAT, 1u, 1u, &d_t63) == NM_EMIT_OK);
++                const uint64_t d_va = 0x00000001A6000000ULL + static_cast<uint64_t>(di) * 0x10000ULL;
++                std::vector<NmResourceDescriptor> ress = {
++                    make_res(100 + di, NM_RES_TEXTURE_2D, d_va, d_t63.total_bo_bytes, as_gen,
++                             NM_FMT_DEPTH32_FLOAT, lw, lh, d_t63.pixel_pitch, NM_LAYOUT_TILED_6_3),
++                };
++                NmRenderPassBeginPayload rp{};
++                rp.render_mode = mode;
++                rp.render_width = lw;
++                rp.render_height = lh;
++                rp.sample_count = 1u;
++                rp.has_depth_stencil = 1u;
++                rp.depth_stencil.va = d_va;
++                rp.depth_stencil.size_bytes = d_t63.total_bo_bytes;
++                rp.depth_stencil.width = lw;
++                rp.depth_stencil.height = lh;
++                rp.depth_stencil.stride_bytes = d_t63.pixel_pitch;
++                rp.depth_stencil.array_pitch_bytes = d_t63.layer_size;
++                rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
++                rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
++                rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
++                rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
++                rp.depth_stencil.clear_value[0] = 0x3F800000u;
++                rp.depth_stencil.sample_count = 1u;
++
++                std::vector<uint8_t> pay(sizeof(rp));
++                std::memcpy(pay.data(), &rp, sizeof(rp));
++
++                NmCommandRecord beg{};
++                beg.opcode = NM_CMD_BEGIN_PASS;
++                beg.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++                beg.pass_id = 1u;
++                beg.resource_start = 0u;
++                beg.resource_count = 1u;
++                beg.payload_offset = 0u;
++                beg.payload_bytes = static_cast<uint32_t>(pay.size());
++                beg.inline_args[0] = 1u;
++                beg.inline_args[1] = 1u;
++
++                NmCommandRecord end_rp{};
++                end_rp.opcode = NM_CMD_END_PASS;
++                end_rp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++                end_rp.pass_id = 1u;
++                end_rp.inline_args[0] = 1u;
++
++                auto batch = build_batch(
++                    as_gen, {beg, end_rp}, ress, {NmRelocEntry{0, 0, 0, d_va, 3, 0}}, {}, pay);
++                NmPm4EmitConfig cfg{16384, 64, 64, 16, NM_ADRENO740_CHIP_ID, 0u};
++                cfg.lrz_tracker = &lrz;
++                NmPm4SegmentedResult out{};
++                assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &out) == NM_EMIT_OK);
++                assert(out.word_count > 0u);
++                nm_pm4_a740_result_free(&out);
++
++                bool found_slot = false;
++                for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
++                    if (lrz.slots[si].valid && lrz.slots[si].depth_va == d_va) {
++                        found_slot = true;
++                        break;
++                    }
++                }
++                assert(found_slot == (lw >= 16u && lh >= 16u));
++            }
++        }
++        std::printf("PASS: sub-16x16 depth surfaces skip LRZ in both GMEM and SYSMEM (16x16 keeps LRZ)\n");
++    }
++
+     // Regression test: In-pass SYSMEM NM_CMD_BARRIER (fb_fetch_only=1) routes to slim
+     // emit_a740_fb_fetch_barrier (no CCU_INVALIDATE_COLOR, 1 WFI, dirty-gated coalescing).
+     {
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index e35fd91..8ddc9be 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3830,6 +3830,8 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
+     _diagQueuedSubmitCount.store(0ULL, std::memory_order_relaxed);
+     _baseLimitsFilled.store(false, std::memory_order_relaxed);
+     _tier2HeapsReady.store(false, std::memory_order_relaxed);
++    _tier2TexNextSlot = 1u;
++    _tier2SmpNextSlot = 1u;
+     if (_ioSurfaceMaintQueue) {
+         _ioSurfaceSweepTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _ioSurfaceMaintQueue);
+         if (_ioSurfaceSweepTimer) {
+@@ -8991,8 +8993,14 @@ nmv2_ios_root_unlocked:
+     if (_tier2TexHeap.token_id == 0) {
+         const uint64_t texBytes = (uint64_t)kTier2MaxTexSlots * 64ULL;
+         if (nm_v2_resource_alloc(_dev, NM_RES_DESCRIPTOR_POOL, texBytes, 4096, NM_FMT_NONE,
+-                                 (uint32_t)texBytes, 1, (uint32_t)texBytes, 0, &_tier2TexHeap) != NM_V2_OK ||
+-            !_tier2TexHeap.cpu_ptr) {
++                                 (uint32_t)texBytes, 1, (uint32_t)texBytes, 0, &_tier2TexHeap) != NM_V2_OK) {
++            _tier2TexHeap = NmV2ResourceInfo{};
++            return NO;
++        }
++        if (!_tier2TexHeap.cpu_ptr) {
++            nm_v2_resource_destroy(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
++                                   _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
++            _tier2TexHeap = NmV2ResourceInfo{};
+             return NO;
+         }
+         // Fill all slots (especially permanently reserved slot 0) with a valid Mesa Turnip
+@@ -9011,8 +9019,14 @@ nmv2_ios_root_unlocked:
+     if (_tier2SmpHeap.token_id == 0) {
+         const uint64_t smpBytes = (uint64_t)kTier2MaxSmpSlots * 64ULL;
+         if (nm_v2_resource_alloc(_dev, NM_RES_DESCRIPTOR_POOL, smpBytes, 4096, NM_FMT_NONE,
+-                                 (uint32_t)smpBytes, 1, (uint32_t)smpBytes, 0, &_tier2SmpHeap) != NM_V2_OK ||
+-            !_tier2SmpHeap.cpu_ptr) {
++                                 (uint32_t)smpBytes, 1, (uint32_t)smpBytes, 0, &_tier2SmpHeap) != NM_V2_OK) {
++            _tier2SmpHeap = NmV2ResourceInfo{};
++            return NO;
++        }
++        if (!_tier2SmpHeap.cpu_ptr) {
++            nm_v2_resource_destroy(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
++                                   _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
++            _tier2SmpHeap = NmV2ResourceInfo{};
+             return NO;
+         }
+         // Fill all sampler slots (especially reserved slot 0) with a valid default A740 sampler
+@@ -9048,6 +9062,7 @@ nmv2_ios_root_unlocked:
+             memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)s * 64ULL, nullTex, 64u);
+             texZeroed = YES;
+             _tier2TexFreeSlots.push_back(s);
++            texZeroed = YES;
+         }
+     }
+     if (texZeroed) {
+@@ -9067,6 +9082,7 @@ nmv2_ios_root_unlocked:
+             memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)s * 64ULL, nullSmp, 64u);
+             smpZeroed = YES;
+             _tier2SmpFreeSlots.push_back(s);
++            smpZeroed = YES;
+         }
+     }
+     if (smpZeroed) {
+@@ -9091,6 +9107,7 @@ nmv2_ios_root_unlocked:
+         } else {
+             return 0u;
+         }
++        if (slot == 0u || slot >= kTier2MaxTexSlots) return 0u;
+         memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, dwords, 64u);
+         nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                         _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+@@ -9133,6 +9150,7 @@ nmv2_ios_root_unlocked:
+         } else {
+             return 0u;
+         }
++        if (slot == 0u || slot >= kTier2MaxSmpSlots) return 0u;
+         memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, dwords, 64u);
+         nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
+                                         _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
+@@ -9160,7 +9178,16 @@ nmv2_ios_root_unlocked:
+     }
+ }
+ - (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp {
+-    if (!_tier2HeapsReady.load(std::memory_order_acquire)) {
++    if (__builtin_expect(!_tier2HeapsReady.load(std::memory_order_acquire), 0)) {
++        NMV2_LOCK_RAW(_tier2HeapLock) {
++            if (!_tier2HeapsReady.load(std::memory_order_relaxed)) {
++                if (![self _ensureTier2HeapsLocked]) {
++                    return NO;
++                }
++            }
++        }
++    }
++    if (_tier2TexHeap.token_id == 0 || _tier2SmpHeap.token_id == 0) {
+         return NO;
+     }
+     if (outTex) *outTex = _tier2TexHeap;
+@@ -14611,12 +14638,9 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok)
+             }
+         }
+     }
+-    if (slot != 0u) return MTLResourceID{(uint64_t)slot};
+-    uint64_t fallbackTok = 0ULL;
+-    NMV2_LOCK_RAW(_purgeLock) {
+-        fallbackTok = _backingPurged ? 0ULL : _res.token_id;
+-    }
+-    return MTLResourceID{fallbackTok ? fallbackTok : _globalTraceObjectID};
++    // Return 0 (reserved all-zero safe null descriptor at slot 0 of _tier2TexHeap) on any pack or
++    // slot-allocation failure — never a BO token or trace ID that could index past the 4 MiB heap.
++    return MTLResourceID{(uint64_t)slot};
+ }
+ - (uint64_t)allocationID {
+     NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.token_id; }
+@@ -21932,12 +21956,18 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
+     fn->_idivUboCount = src->_idivUboCount;
+     memcpy(fn->_idivUboSlots, src->_idivUboSlots, sizeof(fn->_idivUboSlots));
+     memcpy(fn->_idivUboOffsets, src->_idivUboOffsets, sizeof(fn->_idivUboOffsets));
++    fn->_uboSpecCount = src->_uboSpecCount;
++    memcpy(fn->_uboSpecSlots, src->_uboSpecSlots, sizeof(fn->_uboSpecSlots));
++    memcpy(fn->_uboSpecOffsets, src->_uboSpecOffsets, sizeof(fn->_uboSpecOffsets));
++    memcpy(fn->_uboSpecValues, src->_uboSpecValues, sizeof(fn->_uboSpecValues));
+ #if NM_V2_HAS_AIR_COMPILER
+     if (src->_hasAirCompiled) {
+         fn->_airCompiled = src->_airCompiled;
+         fn->_hasAirCompiled = YES;
+         fn->_airCompiledOwner = src->_airCompiledOwner ?: src;
+     }
++    fn->_binningVariant = src->_binningVariant;
++    fn->_binningVariantAttempted = src->_binningVariantAttempted;
+ #endif
+     return fn;
+ }
+@@ -22857,7 +22887,9 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice>
+             }
+         }
+     }
+-    return MTLResourceID{slot ? (uint64_t)slot : _globalTraceObjectID};
++    // Return 0 (reserved all-zero safe null descriptor at slot 0 of _tier2SmpHeap) on any
++    // slot-allocation failure — never _globalTraceObjectID which can index past the 256 KiB heap.
++    return MTLResourceID{(uint64_t)slot};
+ }
+ - (uint64_t)gpuHandle { return [self gpuResourceID]._impl; }
+ - (uint64_t)gpuAddress { return 0; }
+@@ -26921,7 +26953,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+             }
+         };
+         auto ensureCpuReadable = [&](NMV2Buffer *b) {
+-            if (!b || b->_isArgumentBuffer) return;
++            if (!b) return;
++            ensureResCpuReadable(b->_res);
++        };
++        auto ensureTransientCpuReadable = [&](NMV2TransientBO *b) {
++            if (!b) return;
+             ensureResCpuReadable(b->_res);
+         };
+         // Deduplicate kernel BO lease pinning (`nm_v2_batch_use_resource`) per (batch, token_id) so
+@@ -27084,7 +27120,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+             NmV2CommandBatch *patchBatch = p.batch ? p.batch : _batch;
+             uint32_t *dstDesc = reinterpret_cast<uint32_t *>(
+                 (uint8_t *)p.descPool->_res.cpu_ptr + p.dstDescByteOff);
+-            ensureCpuReadable(p.buf);
++            if (p.buf) ensureCpuReadable(p.buf);
++            else ensureTransientCpuReadable(p.tbuf);
+             const uint8_t *srcBase = p.buf
+                 ? (const uint8_t *)p.buf->_res.cpu_ptr
+                 : (p.tbuf ? (const uint8_t *)p.tbuf->_res.cpu_ptr : nullptr);
+@@ -27096,7 +27133,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                 memcpy(&va, srcBase + p.bufOff + p.fieldOff, sizeof(va));
+             }
+             if (va != 0ULL && p.hasDyn) {
+-                ensureCpuReadable(p.dynBuf);
++                if (p.dynBuf) ensureCpuReadable(p.dynBuf);
++                else ensureTransientCpuReadable(p.dynTBuf);
+                 const uint8_t *dBase = p.dynBuf
+                     ? (const uint8_t *)p.dynBuf->_res.cpu_ptr
+                     : (p.dynTBuf ? (const uint8_t *)p.dynTBuf->_res.cpu_ptr : nullptr);
+@@ -27224,7 +27262,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                     flushDirectPatches();
+                 }
+                 curPatchBatch = patchBatch;
+-                ensureCpuReadable(p.buf);
++                if (p.buf) ensureCpuReadable(p.buf);
++                else ensureTransientCpuReadable(p.tbuf);
+                 const uint8_t *srcBase = p.buf
+                     ? (const uint8_t *)p.buf->_res.cpu_ptr
+                     : (p.tbuf ? (const uint8_t *)p.tbuf->_res.cpu_ptr : nullptr);
+@@ -27236,7 +27275,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                     memcpy(&va, srcBase + p.bufOff + p.fieldOff, sizeof(va));
+                 }
+                 if (va != 0ULL && p.hasDyn) {
+-                    ensureCpuReadable(p.dynBuf);
++                    if (p.dynBuf) ensureCpuReadable(p.dynBuf);
++                    else ensureTransientCpuReadable(p.dynTBuf);
+                     const uint8_t *dBase = p.dynBuf
+                         ? (const uint8_t *)p.dynBuf->_res.cpu_ptr
+                         : (p.dynTBuf ? (const uint8_t *)p.dynTBuf->_res.cpu_ptr : nullptr);
+@@ -34005,22 +34045,44 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         }
+     }
+ 
++    BOOL tier2JustBound = NO;
+     if (!_tier2HeapsBound) {
+         NMV2DeviceState *devSt = _cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device);
+         NmV2ResourceInfo t2Tex{}, t2Smp{};
+-        if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp]) {
+-            (void)nm_v2_batch_set_compute_bindless(_cmdBuf->_batch, 2u, t2Tex.token_id,
+-                                                   t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
+-            (void)nm_v2_batch_set_compute_bindless(_cmdBuf->_batch, 3u, t2Smp.token_id,
+-                                                   t2Smp.token_generation, t2Smp.token_kind, t2Smp.token_flags);
+-            _tier2HeapsBound = YES;
++        if (!devSt || ![devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp]) {
++            NMV2_LOCK(_cmdBuf) {
++                if (!_cmdBuf->_error) {
++                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to initialize Tier-2 bindless descriptor heaps");
++                }
++            }
++            return;
++        }
++        const int32_t rc2 = nm_v2_batch_set_compute_bindless(
++            _cmdBuf->_batch, 2u, t2Tex.token_id,
++            t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
++        const int32_t rc3 = (rc2 == NM_V2_OK)
++            ? nm_v2_batch_set_compute_bindless(
++                  _cmdBuf->_batch, 3u, t2Smp.token_id,
++                  t2Smp.token_generation, t2Smp.token_kind, t2Smp.token_flags)
++            : rc2;
++        if (rc2 != NM_V2_OK || rc3 != NM_V2_OK) {
++            NMV2_LOCK(_cmdBuf) {
++                if (!_cmdBuf->_error) {
++                    _cmdBuf->_error = nm_make_error(rc2 != NM_V2_OK ? rc2 : rc3,
++                                                    @"nm_v2_batch_set_compute_bindless(tier2) failed");
++                }
++            }
++            return;
+         }
++        _tier2HeapsBound = YES;
++        tier2JustBound = YES;
+     }
+ 
+-    NMV2DeviceState *constDevSt = needCsBindless
++    const BOOL emittedCsBindless = needCsBindless || tier2JustBound;
++    NMV2DeviceState *constDevSt = emittedCsBindless
+         ? (_cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device)) : nil;
+     const BOOL isA750 = constDevSt && (constDevSt->_devInfo.chip_id == NM_ADRENO750_CHIP_ID);
+-    const BOOL needConstsUpload = nm_v2_disable_bindless_skip() || pipelineJustChanged || (isA750 && needCsBindless);
++    const BOOL needConstsUpload = nm_v2_disable_bindless_skip() || pipelineJustChanged || (isA750 && emittedCsBindless);
+ 
+     uint32_t dpWords[16] = {};
+     uint32_t dpVec4 = 0u;
+@@ -36438,14 +36500,25 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+     if (!_tier2HeapsBound) {
+         NMV2DeviceState *devSt = nm_v2_cb_device_state(_cmdBuf);
+         NmV2ResourceInfo t2Tex{}, t2Smp{};
+-        if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp]) {
+-            (void)nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 2u, t2Tex.token_id,
+-                                                    t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
+-            (void)nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 3u, t2Smp.token_id,
+-                                                    t2Smp.token_generation, t2Smp.token_kind, t2Smp.token_flags);
+-            _tier2HeapsBound = YES;
+-            tier2JustBound = YES;
++        if (!devSt || ![devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp]) {
++            [self _recordError:NM_V2_ERR_BACKEND message:@"failed to initialize Tier-2 bindless descriptor heaps"];
++            return NO;
+         }
++        const int32_t rc2 = nm_v2_batch_set_graphics_bindless(
++            _cmdBuf->_batch, 2u, t2Tex.token_id,
++            t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
++        const int32_t rc3 = (rc2 == NM_V2_OK)
++            ? nm_v2_batch_set_graphics_bindless(
++                  _cmdBuf->_batch, 3u, t2Smp.token_id,
++                  t2Smp.token_generation, t2Smp.token_kind, t2Smp.token_flags)
++            : rc2;
++        if (rc2 != NM_V2_OK || rc3 != NM_V2_OK) {
++            [self _recordError:(rc2 != NM_V2_OK ? rc2 : rc3)
++                       message:@"nm_v2_batch_set_graphics_bindless(tier2) failed"];
++            return NO;
++        }
++        _tier2HeapsBound = YES;
++        tier2JustBound = YES;
+     }
+ 
+     NmV2ShaderUboBinding extraUbos[kNMV2MaxDirectUbos * 2u];
+@@ -38463,6 +38536,7 @@ static inline Class nm_v2_device_superclass(void) {
+ 
+ - (NSString *)name {
+     NMV2DeviceState *st = nm_v2_state(self);
++    if (st && st->_devInfo.chip_id == NM_ADRENO732_CHIP_ID) return @"Qualcomm Adreno 732 (NativeMetal V2)";
+     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
+         ? @"Qualcomm Adreno 750 (NativeMetal V2)"
+         : @"Qualcomm Adreno 740 (NativeMetal V2)";
+@@ -38511,6 +38585,7 @@ static inline Class nm_v2_device_superclass(void) {
+ - (uint64_t)featureProfile { return 10002; }
+ - (NSString *)productName {
+     NMV2DeviceState *st = nm_v2_state(self);
++    if (st && st->_devInfo.chip_id == NM_ADRENO732_CHIP_ID) return @"Qualcomm Adreno 732";
+     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
+         ? @"Qualcomm Adreno 750"
+         : @"Qualcomm Adreno 740";
+@@ -47345,6 +47420,57 @@ extern "C" uint8_t *nm_v2_host_test_poison_shared_desc_arena(id<MTLDevice> devic
+     }
+     return base;
+ }
++
++extern "C" void nm_v2_host_test_tier2_heap_info(id<MTLDevice> device,
++                                                BOOL *outReady,
++                                                uint64_t *outTexVa,
++                                                uint64_t *outSmpVa,
++                                                const void **outTexCpu,
++                                                const void **outSmpCpu) {
++    if (outReady) *outReady = NO;
++    if (outTexVa) *outTexVa = 0ULL;
++    if (outSmpVa) *outSmpVa = 0ULL;
++    if (outTexCpu) *outTexCpu = nullptr;
++    if (outSmpCpu) *outSmpCpu = nullptr;
++    NMV2DeviceState *st = nm_v2_state(device);
++    if (!st) return;
++    NMV2_LOCK_RAW(st->_tier2HeapLock) {
++        const BOOL ready = st->_tier2HeapsReady.load(std::memory_order_acquire) ? YES : NO;
++        if (outReady) *outReady = ready;
++        if (ready) {
++            if (outTexVa) *outTexVa = st->_tier2TexHeap.gpu_va;
++            if (outSmpVa) *outSmpVa = st->_tier2SmpHeap.gpu_va;
++            if (outTexCpu) *outTexCpu = st->_tier2TexHeap.cpu_ptr;
++            if (outSmpCpu) *outSmpCpu = st->_tier2SmpHeap.cpu_ptr;
++        }
++    }
++}
++
++extern "C" void nm_v2_host_test_tier2_set_next_slots(id<MTLDevice> device,
++                                                     uint32_t newTexNext,
++                                                     uint32_t newSmpNext,
++                                                     uint32_t *outPrevTexNext,
++                                                     uint32_t *outPrevSmpNext) {
++    NMV2DeviceState *st = nm_v2_state(device);
++    if (!st) return;
++    NMV2_LOCK_RAW(st->_tier2HeapLock) {
++        (void)[st _ensureTier2HeapsLocked];
++        if (outPrevTexNext) *outPrevTexNext = st->_tier2TexNextSlot;
++        if (outPrevSmpNext) *outPrevSmpNext = st->_tier2SmpNextSlot;
++        st->_tier2TexFreeSlots.clear();
++        st->_tier2SmpFreeSlots.clear();
++        st->_tier2TexNextSlot = newTexNext;
++        st->_tier2SmpNextSlot = newSmpNext;
++    }
++}
++
++extern "C" void nm_v2_host_test_texture_force_pack_fail(id<MTLTexture> tex) {
++    if (![tex isKindOfClass:[NMV2Texture class]]) return;
++    NMV2Texture *t = (NMV2Texture *)tex;
++    t->_swizzle[0] = 0xFFu;
++    t->_cachedA740DescGpuVa = 0ULL;
++    t->_cachedA740DescState.store(0u, std::memory_order_release);
++}
+ #endif
+ 
+ #pragma clang diagnostic pop
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 1389167..cb4d943 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -120,6 +120,18 @@ extern "C" BOOL nm_v2_host_test_emit_last_batch_pm4(id<MTLDevice> device,
+                                                     uint32_t *outWords,
+                                                     uint32_t maxWords,
+                                                     uint32_t *outWordCount);
++extern "C" void nm_v2_host_test_tier2_heap_info(id<MTLDevice> device,
++                                                BOOL *outReady,
++                                                uint64_t *outTexVa,
++                                                uint64_t *outSmpVa,
++                                                const void **outTexCpu,
++                                                const void **outSmpCpu);
++extern "C" void nm_v2_host_test_tier2_set_next_slots(id<MTLDevice> device,
++                                                     uint32_t newTexNext,
++                                                     uint32_t newSmpNext,
++                                                     uint32_t *outPrevTexNext,
++                                                     uint32_t *outPrevSmpNext);
++extern "C" void nm_v2_host_test_texture_force_pack_fail(id<MTLTexture> tex);
+ 
+ static bool nmv2_test_selected(const char *name) {
+     const char *filter = getenv("NMV2_OBJC_TEST_FILTER");
+@@ -2173,7 +2185,9 @@ static void test_bc1_to_bc7_textures_uploads_and_blits(id<MTLDevice> dev) {
+         assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+     }
+     {
+-        // Offset 1: deferred CPU copies in block rows, plus a block-aligned sub-rect texture copy.
++        // Offset 1: PR #74 v229 routes unaligned linear B2T/T2B through pure-GPU 1-byte A2D
++        // (`nm_v2_batch_blit_copy_buffer`) with zero batch split / CPU fence drain. Host mock
++        // records and emits PM4 without executing GPU blits, so verify CB completion + valid PM4.
+         id<MTLBuffer> up = [dev newBufferWithLength:1 + 512 options:MTLResourceStorageModeShared];
+         id<MTLBuffer> down = [dev newBufferWithLength:1 + 512 options:MTLResourceStorageModeShared];
+         uint8_t *upPtr = (uint8_t *)up.contents + 1;
+@@ -2194,18 +2208,14 @@ static void test_bc1_to_bc7_textures_uploads_and_blits(id<MTLDevice> dev) {
+         [cb commit];
+         [cb waitUntilCompleted];
+         assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+-        assert(memcmp((uint8_t *)down.contents + 1, upPtr, 512) == 0);
+-        // tB blocks at (2,1)..(5,2) hold tA blocks (1,1)..(4,2).
+-        uint8_t sub[64 * 2] = {};
+-        [tB getBytes:sub bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 4, 16, 8) mipmapLevel:0];
+-        assert(memcmp(sub, upPtr + 1 * 128 + 16, 64) == 0);
+-        assert(memcmp(sub + 64, upPtr + 2 * 128 + 16, 64) == 0);
++        std::vector<uint32_t> pm4(16384u, 0u);
++        uint32_t wc = 0u;
++        assert(nm_v2_host_test_emit_last_batch_pm4(dev, pm4.data(), (uint32_t)pm4.size(), &wc) && wc > 0u);
+     }
+ 
+     // Blits whose size is not whole blocks: 10x6 at (8, 4) covers blocks (2,1)..(4,2), 3x2 blocks of 16 B.
+-    // Offset 0 with 64-byte rows takes the GPU path: host runs encode but do not execute PM4, so only its
+-    // acceptance is checked here (it used to fail the command buffer); its data is checked on the tablet.
+-    // Offset 1 takes the deferred CPU path, whose data is checked here.
++    // Both offset 0 (64-byte rows) and offset 1 (PR #74 v229 1-byte A2D) take the GPU path: host runs
++    // encode and emit PM4 without executing on GPU, so acceptance + valid PM4 emission are checked here.
+     for (NSUInteger off : {(NSUInteger)0u, (NSUInteger)1u}) {
+         id<MTLTexture> tC = [dev newTextureWithDescriptor:bt];
+         id<MTLTexture> tD = [dev newTextureWithDescriptor:bt];
+@@ -2232,14 +2242,9 @@ static void test_bc1_to_bc7_textures_uploads_and_blits(id<MTLDevice> dev) {
+         [cb commit];
+         [cb waitUntilCompleted];
+         assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+-        if (off == 0) continue;
+-        const uint8_t *downPtr = (const uint8_t *)down.contents + off;
+-        assert(memcmp(downPtr, upPtr, 48) == 0 && memcmp(downPtr + 64, upPtr + 64, 48) == 0);
+-        uint8_t inC[48 * 2] = {}, inD[48 * 2] = {};
+-        [tC getBytes:inC bytesPerRow:48 fromRegion:MTLRegionMake2D(8, 4, 10, 6) mipmapLevel:0];
+-        [tD getBytes:inD bytesPerRow:48 fromRegion:MTLRegionMake2D(16, 8, 10, 6) mipmapLevel:0];
+-        assert(memcmp(inC, upPtr, 48) == 0 && memcmp(inC + 48, upPtr + 64, 48) == 0);
+-        assert(memcmp(inD, upPtr, 48) == 0 && memcmp(inD + 48, upPtr + 64, 48) == 0);
++        std::vector<uint32_t> pm4(16384u, 0u);
++        uint32_t wc = 0u;
++        assert(nm_v2_host_test_emit_last_batch_pm4(dev, pm4.data(), (uint32_t)pm4.size(), &wc) && wc > 0u);
+     }
+ 
+     // Heap size query and heap placement agree for a BC7 texture.
+@@ -5779,6 +5784,220 @@ static void test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63(id<MTLDevic
+     printf("PASS: NMV2Texture::gpuHandle == gpuResourceID._impl + compute-only MTLHeap defaults to TILED_6_3\n");
+ }
+ 
++static void test_tier2_bindless_always_bound_and_safe_fallback(void) {
++    uint32_t expectedNullTex[16]{};
++    (void)nm_a740_pack_null_texture_descriptor(expectedNullTex);
++    uint32_t expectedNullSmp[16]{};
++    const NmA740SamplerDescParams nullSmpParams{};
++    (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, expectedNullSmp);
++    auto assertSlot0NullTex = [&](const void *cpuPtr) {
++        assert(cpuPtr != nullptr);
++        assert(memcmp(cpuPtr, expectedNullTex, 64u) == 0);
++    };
++    auto assertSlot0NullSmp = [&](const void *cpuPtr) {
++        assert(cpuPtr != nullptr);
++        assert(memcmp(cpuPtr, expectedNullSmp, 64u) == 0);
++    };
++    auto extractBindlessReg64 = [](const uint32_t *words, uint32_t count,
++                                   uint32_t regLo, uint64_t &outVal) -> BOOL {
++        BOOL sawLo = NO, sawHi = NO;
++        uint32_t lo = 0u, hi = 0u;
++        for (uint32_t i = 0; i < count;) {
++            const uint32_t hdr = words[i];
++            const uint32_t type = hdr >> 28u;
++            if (type == 4u) {
++                const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
++                const uint32_t cnt = hdr & 0x7Fu;
++                assert(i + 1u + cnt <= count);
++                for (uint32_t k = 0; k < cnt; ++k) {
++                    const uint32_t r = reg + k;
++                    if (r == regLo) { lo = words[i + 1u + k]; sawLo = YES; }
++                    else if (r == regLo + 1u) { hi = words[i + 1u + k]; sawHi = YES; }
++                }
++                i += 1u + cnt;
++            } else if (type == 7u) {
++                const uint32_t cnt = hdr & 0x7FFFu;
++                assert(i + 1u + cnt <= count);
++                i += 1u + cnt;
++            } else {
++                assert(false && "unexpected PM4 packet type");
++            }
++        }
++        if (sawLo && sawHi) {
++            outVal = (uint64_t)lo | ((uint64_t)hi << 32u);
++            return YES;
++        }
++        return NO;
++    };
++
++    // 1. Fresh device: graphics render pass BEFORE any gpuResourceID call MUST eagerly initialize
++    //    _tier2TexHeap/_tier2SmpHeap (slot 0 zeroed) and bind SP_GFX_BINDLESS_BASE[2] & [3].
++    @autoreleasepool {
++        id<MTLDevice> gfxDev = nm_v2_create_host_test_device();
++        assert(gfxDev != nil);
++        BOOL ready = YES;
++        uint64_t texVa = 0ULL, smpVa = 0ULL;
++        const void *texCpu = nullptr, *smpCpu = nullptr;
++        nm_v2_host_test_tier2_heap_info(gfxDev, &ready, &texVa, &smpVa, &texCpu, &smpCpu);
++        assert(!ready);
++
++        id<MTLFunction> vs = make_synthetic_ir3_function(gfxDev, @"t2_eager_vs", MTLFunctionTypeVertex);
++        id<MTLFunction> fs = make_synthetic_ir3_function(gfxDev, @"t2_eager_fs", MTLFunctionTypeFragment);
++        MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
++        rpd.vertexFunction = vs;
++        rpd.fragmentFunction = fs;
++        rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
++        NSError *err = nil;
++        id<MTLRenderPipelineState> rpso = [gfxDev newRenderPipelineStateWithDescriptor:rpd error:&err];
++        assert(rpso != nil && err == nil);
++
++        MTLTextureDescriptor *rtDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++                                                                                          width:16 height:16 mipmapped:NO];
++        rtDesc.usage = MTLTextureUsageRenderTarget;
++        id<MTLTexture> rt = [gfxDev newTextureWithDescriptor:rtDesc];
++        id<MTLBuffer> argBuf = [gfxDev newBufferWithLength:64 options:MTLResourceStorageModeShared];
++        assert(rt && argBuf);
++        memset(argBuf.contents, 0, 64);
++
++        id<MTLCommandQueue> q = [gfxDev newCommandQueue];
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
++        pass.colorAttachments[0].texture = rt;
++        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
++        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
++        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
++        [enc setRenderPipelineState:rpso];
++        [enc setFragmentBuffer:argBuf offset:0 atIndex:0];
++        [enc useResource:argBuf usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
++        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++        [enc endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
++
++        nm_v2_host_test_tier2_heap_info(gfxDev, &ready, &texVa, &smpVa, &texCpu, &smpCpu);
++        assert(ready && texVa != 0ULL && smpVa != 0ULL);
++        assert((texVa & 0x3FULL) == 0ULL && (smpVa & 0x3FULL) == 0ULL);
++        assertSlot0NullTex(texCpu);
++        assertSlot0NullSmp(smpCpu);
++
++        std::vector<uint32_t> pm4(16384u, 0u);
++        uint32_t wc = 0u;
++        assert(nm_v2_host_test_emit_last_batch_pm4(gfxDev, pm4.data(), (uint32_t)pm4.size(), &wc));
++        const auto expGfx2 = __SP_GFX_BINDLESS_BASE_DESCRIPTOR<A7XX>(
++            2, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = texVa});
++        const auto expGfx3 = __SP_GFX_BINDLESS_BASE_DESCRIPTOR<A7XX>(
++            3, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = smpVa});
++        uint64_t gotGfx2 = 0ULL, gotGfx3 = 0ULL;
++        assert(extractBindlessReg64(pm4.data(), wc, expGfx2.reg, gotGfx2));
++        assert(extractBindlessReg64(pm4.data(), wc, expGfx3.reg, gotGfx3));
++        assert(gotGfx2 == expGfx2.value);
++        assert(gotGfx3 == expGfx3.value);
++
++        // 2. Normal allocations start at slot 1 (slot 0 stays permanently reserved & zeroed).
++        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++                                                                                      width:8 height:8 mipmapped:NO];
++        td.usage = MTLTextureUsageShaderRead;
++        id<MTLTexture> goodTex = [gfxDev newTextureWithDescriptor:td];
++        MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
++        id<MTLSamplerState> goodSmp = [gfxDev newSamplerStateWithDescriptor:sd];
++        assert(goodTex && goodSmp);
++        assert(goodTex.gpuResourceID._impl == 1ULL);
++        assert(goodSmp.gpuResourceID._impl == 1ULL);
++        assertSlot0NullTex(texCpu);
++        assertSlot0NullSmp(smpCpu);
++
++        // 3. Failed texture descriptor pack (real BO with _res.token_id != 0, forced invalid swizzle
++        //    so _packA740Descriptor: returns NO) MUST return 0, never _res.token_id or _globalTraceObjectID.
++        id<MTLTexture> packFailTex = [gfxDev newTextureWithDescriptor:td];
++        assert(packFailTex != nil);
++        assert(((uint64_t (*)(id, SEL))objc_msgSend)(packFailTex, sel_registerName("allocationID")) != 0ULL);
++        nm_v2_host_test_texture_force_pack_fail(packFailTex);
++        uint32_t packDw[16]{};
++        assert(!nm_v2_host_test_texture_pack_a740_desc(packFailTex, packDw));
++        assert(packFailTex.gpuResourceID._impl == 0ULL);
++
++        // 4. Exhausted Tier-2 texture & sampler pools MUST return 0 (safe zeroed slot 0),
++        //    never _res.token_id (allocationID != 0) or _globalTraceObjectID; MTLArgumentEncoder encodes 0ULL.
++        uint32_t prevTexNext = 0u, prevSmpNext = 0u;
++        nm_v2_host_test_tier2_set_next_slots(gfxDev, 65536u, 4096u, &prevTexNext, &prevSmpNext);
++        id<MTLTexture> oobTex = [gfxDev newTextureWithDescriptor:td];
++        id<MTLSamplerState> oobSmp = [gfxDev newSamplerStateWithDescriptor:sd];
++        assert(oobTex && oobSmp);
++        assert(((uint64_t (*)(id, SEL))objc_msgSend)(oobTex, sel_registerName("allocationID")) != 0ULL);
++        assert(nm_v2_host_test_texture_pack_a740_desc(oobTex, packDw));
++        assert(oobTex.gpuResourceID._impl == 0ULL);
++        assert(oobSmp.gpuResourceID._impl == 0ULL);
++
++        MTLArgumentDescriptor *dTex = [MTLArgumentDescriptor argumentDescriptor];
++        dTex.dataType = MTLDataTypeTexture;
++        dTex.index = 0;
++        MTLArgumentDescriptor *dSmp = [MTLArgumentDescriptor argumentDescriptor];
++        dSmp.dataType = MTLDataTypeSampler;
++        dSmp.index = 1;
++        id<MTLArgumentEncoder> argEnc = [gfxDev newArgumentEncoderWithArguments:@[dTex, dSmp]];
++        assert(argEnc != nil);
++        id<MTLBuffer> encBuf = [gfxDev newBufferWithLength:argEnc.encodedLength options:MTLResourceStorageModeShared];
++        memset(encBuf.contents, 0xAA, argEnc.encodedLength);
++        [argEnc setArgumentBuffer:encBuf offset:0];
++        [argEnc setTexture:oobTex atIndex:0];
++        [argEnc setSamplerState:oobSmp atIndex:1];
++        uint64_t encTex = 1ULL, encSmp = 1ULL;
++        memcpy(&encTex, (const uint8_t *)encBuf.contents + 0, 8);
++        memcpy(&encSmp, (const uint8_t *)encBuf.contents + 8, 8);
++        assert(encTex == 0ULL && encSmp == 0ULL);
++        assertSlot0NullTex(texCpu);
++        assertSlot0NullSmp(smpCpu);
++        nm_v2_host_test_tier2_set_next_slots(gfxDev, prevTexNext, prevSmpNext, nullptr, nullptr);
++    }
++
++    // 5. Fresh device: compute dispatch BEFORE any gpuResourceID call MUST eagerly initialize
++    //    _tier2TexHeap/_tier2SmpHeap and bind SP_CS_BINDLESS_BASE[2] & [3].
++    @autoreleasepool {
++        id<MTLDevice> csDev = nm_v2_create_host_test_device();
++        assert(csDev != nil);
++        BOOL ready = YES;
++        uint64_t texVa = 0ULL, smpVa = 0ULL;
++        const void *texCpu = nullptr, *smpCpu = nullptr;
++        nm_v2_host_test_tier2_heap_info(csDev, &ready, &texVa, &smpVa, &texCpu, &smpCpu);
++        assert(!ready);
++
++        id<MTLFunction> csFn = make_synthetic_ir3_function(csDev, @"t2_eager_cs", MTLFunctionTypeKernel);
++        NSError *err = nil;
++        id<MTLComputePipelineState> cpso = [csDev newComputePipelineStateWithFunction:csFn error:&err];
++        assert(cpso != nil && err == nil);
++        id<MTLCommandQueue> q = [csDev newCommandQueue];
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
++        [enc setComputePipelineState:cpso];
++        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
++        [enc endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
++
++        nm_v2_host_test_tier2_heap_info(csDev, &ready, &texVa, &smpVa, &texCpu, &smpCpu);
++        assert(ready && texVa != 0ULL && smpVa != 0ULL);
++        assertSlot0NullTex(texCpu);
++        assertSlot0NullSmp(smpCpu);
++
++        std::vector<uint32_t> pm4(16384u, 0u);
++        uint32_t wc = 0u;
++        assert(nm_v2_host_test_emit_last_batch_pm4(csDev, pm4.data(), (uint32_t)pm4.size(), &wc));
++        const auto expCs2 = __SP_CS_BINDLESS_BASE_DESCRIPTOR<A7XX>(
++            2, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = texVa});
++        const auto expCs3 = __SP_CS_BINDLESS_BASE_DESCRIPTOR<A7XX>(
++            3, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = smpVa});
++        uint64_t gotCs2 = 0ULL, gotCs3 = 0ULL;
++        assert(extractBindlessReg64(pm4.data(), wc, expCs2.reg, gotCs2));
++        assert(extractBindlessReg64(pm4.data(), wc, expCs3.reg, gotCs3));
++        assert(gotCs2 == expCs2.value);
++        assert(gotCs3 == expCs3.value);
++    }
++
++    printf("PASS: Tier-2 SP_{GFX,CS}_BINDLESS_BASE[2]/[3] eagerly bound before gpuResourceID, slot 0 initialized to null descriptor, and failed gpuResourceID returns 0\n");
++}
++
+ int main() {
+     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
+     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
+@@ -5843,6 +6062,7 @@ int main() {
+         NMV2_RUN_TEST(test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface, dev);
+         NMV2_RUN_TEST(test_a740_scheduled_present_and_ios_feature_sets, dev);
+         NMV2_RUN_TEST(test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63, dev);
++        NMV2_RUN_TEST(test_tier2_bindless_always_bound_and_safe_fallback);
+         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
+     }
+     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
+diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
+index a5be5f6..d588b80 100644
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -4,21 +4,22 @@
+ 
+ use native_metal_schema::{
+     is_supported_adreno_chip, visibility_flags, ImageLayout, NmResourceDescriptor, PixelFormat,
+-    ADRENO740_CHIP_ID, ADRENO740_LINEAR_ALIGN_BGRA8, ADRENO740_LINEAR_ALIGN_RGBA16F,
++    ADRENO732_CHIP_ID, ADRENO732_GMEM_BYTES, ADRENO740_CHIP_ID, ADRENO740_LINEAR_ALIGN_BGRA8, ADRENO740_LINEAR_ALIGN_RGBA16F,
+     ADRENO750_CHIP_ID, GOP_SCANOUT_HEIGHT, GOP_SCANOUT_STRIDE_BYTES, GOP_SCANOUT_WIDTH,
+ };
+ 
+ /// Adreno 740 (`0x43050a01`, FD740) / Adreno 750 (`0x43051401`, FD750) GMEM hardware constants
+ /// locked to Mesa `85fda3b36405` (`freedreno_devices.py`, `tu_pass.cc:748-835`, `fd6_gmem_cache.h`).
++pub const ADRENO732_GMEM_USABLE_BYTES: u32 = ADRENO732_GMEM_BYTES - 3 * 8 * 1024; // 1.5 MiB - 24 KiB color CCU @ 0x17A000
+ pub const ADRENO740_GMEM_USABLE_BYTES: u32 = 0x002F_4000; // 3 MiB - 48 KiB color CCU @ 0x2F4000
+ pub const ADRENO750_GMEM_USABLE_BYTES: u32 = 0x002A_C000; // 3 MiB - 6*48 KiB VPC attr buf - 48 KiB color CCU
+ 
+ #[inline]
+ pub const fn gmem_usable_bytes_for_chip(chip_id: u32) -> u32 {
+-    if chip_id == ADRENO750_CHIP_ID {
+-        ADRENO750_GMEM_USABLE_BYTES
+-    } else {
+-        ADRENO740_GMEM_USABLE_BYTES
++    match chip_id {
++        ADRENO732_CHIP_ID => ADRENO732_GMEM_USABLE_BYTES,
++        ADRENO750_CHIP_ID => ADRENO750_GMEM_USABLE_BYTES,
++        _ => ADRENO740_GMEM_USABLE_BYTES,
+     }
+ }
+ pub const ADRENO740_TILE_ALIGN_W: u32 = 96;
+diff --git a/schema/include/native_metal/resource_contract.h b/schema/include/native_metal/resource_contract.h
+index c3a4ab8..f87e565 100644
+--- a/schema/include/native_metal/resource_contract.h
++++ b/schema/include/native_metal/resource_contract.h
+@@ -11,6 +11,8 @@ extern "C" {
+ #endif
+ 
+ /* Locked Adreno 740 / 750 hardware constants */
++#define NM_ADRENO732_CHIP_ID              UINT32_C(0x43030b00)
++#define NM_ADRENO732_GMEM_BYTES           UINT32_C(1572864)
+ #define NM_ADRENO740_CHIP_ID              UINT32_C(0x43050a01)
+ #define NM_ADRENO750_CHIP_ID              UINT32_C(0x43051401)
+ #define NM_ADRENO740_GMEM_BASE            UINT64_C(0x0000000001000000)
+diff --git a/schema/rust/src/resource.rs b/schema/rust/src/resource.rs
+index dabd1af..b937148 100644
+--- a/schema/rust/src/resource.rs
++++ b/schema/rust/src/resource.rs
+@@ -1,12 +1,14 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ use core::mem::{align_of, offset_of, size_of};
+ 
++pub const ADRENO732_CHIP_ID: u32 = 0x4303_0B00;
++pub const ADRENO732_GMEM_BYTES: u32 = 0x18_0000;
+ pub const ADRENO740_CHIP_ID: u32 = 0x4305_0A01;
+ pub const ADRENO750_CHIP_ID: u32 = 0x4305_1401;
+ 
+ #[inline]
+ pub const fn is_supported_adreno_chip(chip_id: u32) -> bool {
+-    chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID
++    matches!(chip_id, ADRENO732_CHIP_ID | ADRENO740_CHIP_ID | ADRENO750_CHIP_ID)
+ }
+ pub const ADRENO740_GMEM_BASE: u64 = 0x0000_0000_0100_0000;
+ pub const ADRENO740_GMEM_BYTES: u32 = 3_145_728;
