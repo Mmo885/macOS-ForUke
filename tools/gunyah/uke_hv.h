@@ -22,6 +22,8 @@ typedef struct {
     uint64_t       vcpu_cap;
     void          *shm_va;
     mach_vm_size_t shm_map_size;
+    void          *ram_va;
+    mach_vm_size_t ram_map_size;
 } uke_hv_vm_t;
 
 typedef struct {
@@ -114,6 +116,19 @@ static inline kern_return_t uke_hv_vm_map_shm(uke_hv_vm_t *vm) {
     return kr;
 }
 
+static inline kern_return_t uke_hv_vm_map_ram(uke_hv_vm_t *vm) {
+    mach_vm_address_t addr = 0;
+    mach_vm_size_t sz = 0;
+    kern_return_t kr = IOConnectMapMemory64(vm->conn, kUkeGunyahMemTypeRam,
+                                            mach_task_self(), &addr, &sz,
+                                            kIOMapAnywhere);
+    if (kr == KERN_SUCCESS) {
+        vm->ram_va = (void *)(uintptr_t)addr;
+        vm->ram_map_size = sz;
+    }
+    return kr;
+}
+
 static inline kern_return_t uke_hv_vm_load(uke_hv_vm_t *vm, uint64_t guest_offset,
                                            const void *data, size_t len) {
     uint64_t in[3] = {guest_offset, (uint64_t)(uintptr_t)data, (uint64_t)len};
@@ -198,6 +213,12 @@ static inline kern_return_t uke_hv_doorbell_ring(uke_hv_vm_t *vm, uint64_t label
 
 static inline kern_return_t uke_hv_vm_destroy(uke_hv_vm_t *vm,
                                               uint64_t *mask_out, int64_t *last_err_out) {
+    if (vm->ram_va) {
+        IOConnectUnmapMemory64(vm->conn, kUkeGunyahMemTypeRam,
+                               mach_task_self(), (mach_vm_address_t)(uintptr_t)vm->ram_va);
+        vm->ram_va = NULL;
+        vm->ram_map_size = 0;
+    }
     if (vm->shm_va) {
         IOConnectUnmapMemory64(vm->conn, kUkeGunyahMemTypeShm,
                                mach_task_self(), (mach_vm_address_t)(uintptr_t)vm->shm_va);

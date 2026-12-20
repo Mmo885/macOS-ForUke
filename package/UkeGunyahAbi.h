@@ -28,6 +28,7 @@ enum UkeGunyahSelector {
 // clientMemoryForType() memory types
 enum UkeGunyahMemType {
     kUkeGunyahMemTypeShm = 0, // MEM_SHARE host+guest shared page(s)
+    kUkeGunyahMemTypeRam = 1, // MEM_SHARE main Guest RAM (zero-copy single-chunk mapping for virtio DMA)
 };
 
 // Defaults & limits (ABI v2: 512 MiB RAM via MEM_APPEND, 16 MiB SHM DMA pool, 4 vCPUs, 8 Doorbells)

@@ -54,6 +54,7 @@
 #define VIRTIO_BLK_F_BLK_SIZE      (1ULL << 6)
 #define VIRTIO_BLK_F_FLUSH         (1ULL << 9)
 #define VIRTIO_F_VERSION_1         (1ULL << 32)
+#define VIRTIO_F_ACCESS_PLATFORM   (1ULL << 33)
 
 // VirtIO-BLK request types & statuses
 #define VIRTIO_BLK_T_IN            0u
@@ -67,7 +68,7 @@
 
 #define VIRTQ_DESC_F_NEXT          1u
 #define VIRTQ_DESC_F_WRITE         2u
-#define UKE_VIRTQ_MAX_SIZE         128u
+#define UKE_VIRTQ_MAX_SIZE         64u
 
 struct uke_virtq_desc {
     uint64_t addr;
@@ -177,7 +178,8 @@ static inline int uke_vblk_init(uke_virtio_blk_dev_t *d, const char *path,
     d->shm_va = (uint8_t *)shm_va;
     d->shm_ipa = shm_ipa;
     d->shm_size = shm_size;
-    d->device_features = VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_BLK_SIZE |
+    d->device_features = VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM |
+                         VIRTIO_BLK_F_BLK_SIZE |
                          VIRTIO_BLK_F_SIZE_MAX | VIRTIO_BLK_F_SEG_MAX |
                          VIRTIO_BLK_F_FLUSH;
     d->raise_irq = raise_irq;
