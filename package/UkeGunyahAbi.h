@@ -8,28 +8,36 @@
 #define UKE_GUNYAH_SERVICE_NAME     "UkeGunyahService"
 #define UKE_GUNYAH_USERCLIENT_CLASS "UkeGunyahUserClient"
 
-// IOUserClient externalMethod selectors
+// IOUserClient externalMethod selectors (v1 0..5 + v2 6..8, binary compatible)
 enum UkeGunyahSelector {
-    kUkeGunyahSelGetCaps    = 0, // out[6]: ready, flags, api_info, flags0, self_vmid, max_ram
-    kUkeGunyahSelCreateVm   = 1, // in[3]: ram_size, shm_size, ipa_base -> out[4]: vmid, ram_size, shm_ipa, shm_size
-    kUkeGunyahSelLoadRegion = 2, // in[3]: guest_offset, user_addr, length
-    kUkeGunyahSelStartVm    = 3, // in[3]: dtb_offset, dtb_size, entry_offset -> out[4]: vcpu_cap, err_stage, dtb_ipa, shm_ipa
-    kUkeGunyahSelVcpuRun    = 4, // in[3]: d0, d1, d2 -> out[5]: hyp_err, state, d0, d1, d2
-    kUkeGunyahSelDestroyVm  = 5, // out[2]: teardown_mask, last_rm_err
-    kUkeGunyahSelCount      = 6,
+    kUkeGunyahSelGetCaps        = 0, // out[6]: ready, flags, api_info, flags0, self_vmid, max_ram
+    kUkeGunyahSelCreateVm       = 1, // in[3]: ram_size, shm_size, ipa_base -> out[4]: vmid, ram_size, shm_ipa, shm_size
+    kUkeGunyahSelLoadRegion     = 2, // in[3]: guest_offset, user_addr, length
+    kUkeGunyahSelStartVm        = 3, // in[3]: dtb_offset, dtb_size, entry_offset -> out[4]: vcpu_cap, err_stage, dtb_ipa, shm_ipa
+    kUkeGunyahSelVcpuRun        = 4, // in[3]: d0, d1, d2 -> out[5]: hyp_err, state, d0, d1, d2 (vCPU 0)
+    kUkeGunyahSelDestroyVm      = 5, // out[2]: teardown_mask, last_rm_err
+    // ABI v2 extensions (M1 + M3):
+    kUkeGunyahSelVcpuRunEx      = 6, // in[4]: vcpu_idx, d0, d1, d2 -> out[5]: hyp_err, state, d0, d1, d2
+    kUkeGunyahSelGetVmResources = 7, // out[4]: vcpu_count, doorbell_tx_count, flags, max_shm_size
+    kUkeGunyahSelDoorbellRing   = 8, // in[2]: label_or_idx (bit63=1 -> match label, else idx), irq_mask -> out[1]: hyp_err
+    kUkeGunyahSelCount          = 9,
 };
+
+#define UKE_GUNYAH_BELL_BY_LABEL_BIT (1ULL << 63)
 
 // clientMemoryForType() memory types
 enum UkeGunyahMemType {
     kUkeGunyahMemTypeShm = 0, // MEM_SHARE host+guest shared page(s)
 };
 
-// Defaults & limits
+// Defaults & limits (ABI v2: 512 MiB RAM via MEM_APPEND, 16 MiB SHM DMA pool, 4 vCPUs, 8 Doorbells)
 #define UKE_GUNYAH_DEFAULT_IPA_BASE  0x80000000ULL
 #define UKE_GUNYAH_DEFAULT_RAM_SIZE  (2ULL * 1024ULL * 1024ULL)
-#define UKE_GUNYAH_MAX_RAM_SIZE      (256ULL * 1024ULL * 1024ULL)
+#define UKE_GUNYAH_MAX_RAM_SIZE      (512ULL * 1024ULL * 1024ULL)
 #define UKE_GUNYAH_DEFAULT_SHM_SIZE  16384ULL
-#define UKE_GUNYAH_MAX_SHM_SIZE      (256ULL * 1024ULL)
+#define UKE_GUNYAH_MAX_SHM_SIZE      (16ULL * 1024ULL * 1024ULL)
+#define UKE_GUNYAH_MAX_VCPUS         4u
+#define UKE_GUNYAH_MAX_DOORBELLS     8u
 #define UKE_GUNYAH_SHM_LABEL         0x53484d31u // "SHM1"
 
 // Gunyah vCPU states returned by kGhVcpuRun (a1)

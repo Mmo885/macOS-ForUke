@@ -288,7 +288,10 @@ static void convertLayers(const native_dpu::LayerDesc *layers, uint32_t count,
         video[i] = {L.video.yBase, L.video.uvBase, L.video.yPitch, L.video.uvPitch,
                     L.video.bytes, L.video.matrix, L.video.tenBit, L.video.fullRange, L.video.transfer};
         ubwc[i] = {L.ubwc.active, L.ubwc.pixelOffset, L.ubwc.pixelPitch, L.ubwc.flagPitch, L.ubwc.totalBytes};
-        const bool isRgbSingle = !L.video.enabled() && L.format != native_dpu::kFmtRgba16f && !L.ubwc.active;
+        // Keep single-layer full-screen scanout (count == 1) on the same 2-pipe VIG0+VIG1
+        // topology for both linear and UBWC 4.0 frames so linear<->UBWC transitions during
+        // boot progress never tear down/rebuild SmartDMA pipes mid-stream.
+        const bool isRgbSingle = (count > 1u) && !L.video.enabled() && L.format != native_dpu::kFmtRgba16f && !L.ubwc.active;
         caps[i] = {L.mrEligible && isRgbSingle && !geom[i].scaled()};
     }
 }
@@ -474,6 +477,10 @@ static void programCtl0Mixers(Dpu9State &st, const sm8550_dpu9::rm::Plan &plan, 
 
     for (unsigned s = 0; s < st.topo.mixers; ++s) {
         uint32_t ext[5] = {};
+        // Always keep Layer Mixer border color pure black so format/pipe transitions never flash white.
+        const uint32_t lm = sm8550_dpu9::lmBase(s);
+        st.io.wrMdp(st.io.cookie, lm + sm8550_dpu9::kLmBorderColor0, 0u);
+        st.io.wrMdp(st.io.cookie, lm + sm8550_dpu9::kLmBorderColor1, 0u);
         if (!blank) {
             for (unsigned i = 0; i < plan.count; ++i) {
                 const auto &a = plan.items[i];
@@ -482,12 +489,6 @@ static void programCtl0Mixers(Dpu9State &st, const sm8550_dpu9::rm::Plan &plan, 
                 fetchActive |= sm8550_dpu9::rm::fetchActiveBit(a.pipe);
                 flushMask |= sm8550_dpu9::rm::ctlFlushBit(a.pipe);
             }
-        } else {
-            uint32_t c0 = 0u, c1 = 0u;
-            sm8550_dpu9::packBorderColor(0xff000000u, c0, c1);
-            const uint32_t lm = sm8550_dpu9::lmBase(s);
-            st.io.wrMdp(st.io.cookie, lm + sm8550_dpu9::kLmBorderColor0, c0);
-            st.io.wrMdp(st.io.cookie, lm + sm8550_dpu9::kLmBorderColor1, c1);
         }
         st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlLayer0 + s * 4u,    ext[0]);
         st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlLayerExt0 + s * 4u, ext[1]);

@@ -21,7 +21,7 @@
 
 extern "C" void uke_gunyah_service_publish(void) __attribute__((weak_import));
 
-static constexpr unsigned kMaxGuestChunks = 12u;
+static constexpr unsigned kMaxGuestChunks = 64u;
 
 struct UkeGunyahChunk {
     IOBufferMemoryDescriptor *buf;
@@ -65,6 +65,11 @@ struct UkeGunyahVm {
     bool initialized;
     bool started;
     uint64_t vcpuCapId;
+    uint64_t vcpuCaps[UKE_GUNYAH_MAX_VCPUS];
+    uint32_t vcpuCount;
+    uint64_t doorbellTxCaps[UKE_GUNYAH_MAX_DOORBELLS];
+    uint32_t doorbellTxLabels[UKE_GUNYAH_MAX_DOORBELLS];
+    uint32_t doorbellTxCount;
     uint64_t lastVcpuState;
 };
 
@@ -73,6 +78,7 @@ namespace {
 // SMCCC 64-bit Fast Vendor-Specific Hypervisor Calls (Gunyah API v1)
 constexpr uint64_t kSmcccVendorHypUid   = 0x8600ff01ULL;
 constexpr uint64_t kGhHypIdentify       = 0xc6008000ULL;
+constexpr uint64_t kGhDoorbellSend      = 0xc6008012ULL;
 constexpr uint64_t kGhMsgqSend          = 0xc600801bULL;
 constexpr uint64_t kGhMsgqRecv          = 0xc600801cULL;
 constexpr uint64_t kGhVcpuRun           = 0xc6008065ULL;
@@ -106,6 +112,9 @@ constexpr uint8_t kRmTypeNotif          = 0x03;
 constexpr uint32_t kRmMsgMemLend        = 0x51000012u;
 constexpr uint32_t kRmMsgMemShare       = 0x51000013u;
 constexpr uint32_t kRmMsgMemReclaim     = 0x51000015u;
+constexpr uint32_t kRmMsgMemAppend      = 0x51000018u;
+constexpr uint8_t  kRmMemCreateAppend   = 0x02u;
+constexpr uint8_t  kRmMemAppendDone     = 0x01u;
 
 constexpr uint32_t kRmMsgVmAllocate     = 0x56000001u;
 constexpr uint32_t kRmMsgVmDeallocate   = 0x56000002u;
@@ -162,7 +171,8 @@ struct GunyahEnv {
 
 GunyahEnv gEnv = {};
 alignas(4096) uint8_t gTxBuf[256];
-alignas(4096) uint8_t gRxBuf[256];
+alignas(4096) uint8_t gRxBuf[2048];
+alignas(4096) uint8_t gRxFrag[256];
 bool gStarted = false;
 uint16_t gSeq = 1;
 uint32_t gLastNotifId = 0;
@@ -646,7 +656,37 @@ int rmRpcCallLocked(uint32_t msgId, const void *reqPayload, size_t reqLen,
                     continue;
                 }
                 if (rtype == kRmTypeReply && rh.seq == seq) {
-                    if (replyLenOut) *replyLenOut = got;
+                    size_t totalLen = got;
+                    const uint8_t remFrags = static_cast<uint8_t>((rh.type >> 2) & 0x3fu);
+                    uint8_t gotFrags = 0;
+                    for (unsigned fa = 0; gotFrags < remFrags && fa < 100; ++fa) {
+                        memset(gRxFrag, 0, sizeof(gRxFrag));
+                        SmcccRes fr = callHyp(gEnv.useSmc, kGhMsgqRecv, gEnv.rxCap,
+                                              reinterpret_cast<uintptr_t>(gRxFrag), 240, 0);
+                        const int64_t fErr = static_cast<int64_t>(fr.a0);
+                        if (fErr == kGhErrOk) {
+                            const size_t fgot = static_cast<size_t>(fr.a1);
+                            if (fgot >= sizeof(RmRpcHdr)) {
+                                RmRpcHdr fh;
+                                memcpy(&fh, gRxFrag, sizeof(fh));
+                                const uint8_t ftype = fh.type & 0x3u;
+                                if (ftype == 0u && fh.seq == seq) { // RM_RPC_MSG_TYPE_CONTINUED
+                                    const size_t pay = fgot - sizeof(RmRpcHdr);
+                                    if (totalLen + pay <= sizeof(gRxBuf)) {
+                                        memcpy(gRxBuf + totalLen, gRxFrag + sizeof(RmRpcHdr), pay);
+                                        totalLen += pay;
+                                    }
+                                    ++gotFrags;
+                                    continue;
+                                }
+                            }
+                            ++notifs;
+                            continue;
+                        }
+                        if (fErr != kGhErrMsgqEmpty) break;
+                        IOSleep(5);
+                    }
+                    if (replyLenOut) *replyLenOut = totalLen;
                     if (recvErrOut) *recvErrOut = kGhErrOk;
                     if (notifsSeenOut) *notifsSeenOut = notifs;
                     return 0;
@@ -708,19 +748,25 @@ int rmMemLendMultiLocked(uint16_t guestVmid, uint8_t perms,
                          const UkeGunyahChunk *chunks, unsigned nChunks,
                          int32_t *errOut, uint32_t *handleOut) {
     if (!chunks || nChunks == 0 || nChunks > kMaxGuestChunks) return -1;
+    // First packet: MEM_LEND supports up to 12 SGL entries (24B overhead + 12*16B = 216B <= 240B).
+    // If nChunks > 12, set MEM_CREATE_FLAG_APPEND (0x02) and stream the rest via MEM_APPEND (0x51000018).
+    const unsigned firstBatch = (nChunks > 12u) ? 12u : nChunks;
+    const bool needAppend = (nChunks > 12u);
+
     uint8_t req[232];
     memset(req, 0, sizeof(req));
-    // Header (8B): mem_type=0, pad0=0, flags=0, pad1=0, label=0
+    // Header (8B): mem_type=0, pad0=0, flags, pad1=0, label=0
+    req[2] = needAppend ? kRmMemCreateAppend : 0u;
     // ACL (8B): acl_n=1, acl_pad=0, acl_vmid, acl_perms, acl_rsvd=0
     uint16_t aclN = 1u;
     memcpy(req + 8,  &aclN, 2);
     memcpy(req + 12, &guestVmid, 2);
     req[14] = perms;
     // Mem entries header (4B): mem_n, mem_pad=0
-    uint16_t memN = static_cast<uint16_t>(nChunks);
+    uint16_t memN = static_cast<uint16_t>(firstBatch);
     memcpy(req + 16, &memN, 2);
     size_t pos = 20u;
-    for (unsigned i = 0; i < nChunks; ++i) {
+    for (unsigned i = 0; i < firstBatch; ++i) {
         memcpy(req + pos,     &chunks[i].phys, 8);
         memcpy(req + pos + 8, &chunks[i].size, 8);
         pos += 16u;
@@ -736,9 +782,48 @@ int rmMemLendMultiLocked(uint16_t guestVmid, uint8_t perms,
         memcpy(&err, gRxBuf + sizeof(RmRpcHdr), 4);
         if (err == 0 && rl >= sizeof(RmRpcHdr) + 8) memcpy(&h, gRxBuf + sizeof(RmRpcHdr) + 4, 4);
     }
-    if (errOut) *errOut = err;
+    if (rc != 0 || err != 0 || !needAppend) {
+        if (errOut) *errOut = err;
+        if (handleOut) *handleOut = h;
+        return rc;
+    }
+
+    // Stream remaining chunks via MEM_APPEND (up to 13 SGL entries/packet: 12B hdr + 13*16B = 220B <= 240B).
+    unsigned sent = firstBatch;
+    while (sent < nChunks) {
+        const unsigned rem = nChunks - sent;
+        const unsigned batch = (rem > 13u) ? 13u : rem;
+        const bool isLast = (sent + batch >= nChunks);
+
+        uint8_t areq[232];
+        memset(areq, 0, sizeof(areq));
+        memcpy(areq + 0, &h, 4);
+        areq[4] = isLast ? kRmMemAppendDone : 0u;
+        uint16_t sglN = static_cast<uint16_t>(batch);
+        memcpy(areq + 8, &sglN, 2);
+        size_t apos = 12u;
+        for (unsigned i = 0; i < batch; ++i) {
+            memcpy(areq + apos,     &chunks[sent + i].phys, 8);
+            memcpy(areq + apos + 8, &chunks[sent + i].size, 8);
+            apos += 16u;
+        }
+        rl = 0; se = 0; re = 0; nf = 0;
+        rc = rmRpcCallLocked(kRmMsgMemAppend, areq, apos, &rl, &se, &re, &nf);
+        err = -999;
+        if (rc == 0 && rl >= sizeof(RmRpcHdr) + 4) {
+            memcpy(&err, gRxBuf + sizeof(RmRpcHdr), 4);
+        }
+        if (rc != 0 || err != 0) {
+            if (errOut) *errOut = err;
+            if (handleOut) *handleOut = h;
+            return rc;
+        }
+        sent += batch;
+    }
+
+    if (errOut) *errOut = 0;
     if (handleOut) *handleOut = h;
-    return rc;
+    return 0;
 }
 
 uint8_t *guestVaForRange(UkeGunyahVm *vm, uint64_t off, uint64_t len) {
@@ -923,6 +1008,8 @@ void teardownVmLocked(UkeGunyahVm *vm, uint64_t *maskOut, int32_t *lastErrOut) {
     vm->initialized = false;
     vm->started = false;
     vm->vcpuCapId = 0;
+    vm->vcpuCount = 0;
+    vm->doorbellTxCount = 0;
     if (maskOut) *maskOut = mask;
     if (lastErrOut) *lastErrOut = lastErr;
 }
@@ -1291,7 +1378,7 @@ IOReturn uke_gunyah_vm_start(UkeGunyahVm *vm, uint64_t dtbOffset, uint64_t dtbSi
     }
     vm->initialized = true;
 
-    // 6. VM_GET_HYP_RESOURCES -> extract first VCPU cap_id (type == 4)
+    // 6. VM_GET_HYP_RESOURCES -> extract all VCPU cap_ids (type == 4) & Doorbell TX cap_ids (type == 0)
     struct __attribute__((packed)) {
         uint16_t vmid;
         uint16_t reserved;
@@ -1300,7 +1387,8 @@ IOReturn uke_gunyah_vm_start(UkeGunyahVm *vm, uint64_t dtbOffset, uint64_t dtbSi
     rc = rmRpcCallLocked(kRmMsgVmGetHypRes, &gresReq, sizeof(gresReq), &gl, &gs, &gr, &gn);
     rmErr = -999;
     uint32_t gResN = 0;
-    uint64_t vcpuCap = 0;
+    vm->vcpuCount = 0;
+    vm->doorbellTxCount = 0;
     if (rc == 0 && gl >= sizeof(RmRpcHdr) + 8) {
         memcpy(&rmErr, gRxBuf + sizeof(RmRpcHdr), 4);
         memcpy(&gResN, gRxBuf + sizeof(RmRpcHdr) + 4, 4);
@@ -1309,13 +1397,22 @@ IOReturn uke_gunyah_vm_start(UkeGunyahVm *vm, uint64_t dtbOffset, uint64_t dtbSi
             const size_t plen = gl - (sizeof(RmRpcHdr) + 8);
             for (uint32_t ei = 0; ei < gResN && (ei + 1) * 44u <= plen; ++ei) {
                 const uint8_t *ent = p + ei * 44u;
-                if (ent[0] == 4u) {
-                    memcpy(&vcpuCap, ent + 12u, 8u);
-                    break;
+                const uint8_t rtype = ent[0];
+                uint32_t rlabel = 0;
+                uint64_t rcap = 0;
+                memcpy(&rlabel, ent + 8u, 4u);
+                memcpy(&rcap, ent + 12u, 8u);
+                if (rtype == 4u && rcap != 0 && vm->vcpuCount < UKE_GUNYAH_MAX_VCPUS) {
+                    vm->vcpuCaps[vm->vcpuCount++] = rcap;
+                } else if (rtype == 0u && rcap != 0 && vm->doorbellTxCount < UKE_GUNYAH_MAX_DOORBELLS) {
+                    vm->doorbellTxLabels[vm->doorbellTxCount] = rlabel;
+                    vm->doorbellTxCaps[vm->doorbellTxCount] = rcap;
+                    ++vm->doorbellTxCount;
                 }
             }
         }
     }
+    const uint64_t vcpuCap = (vm->vcpuCount > 0) ? vm->vcpuCaps[0] : 0ULL;
     if (rc != 0 || rmErr != 0 || vcpuCap == 0) {
         out4[1] = (static_cast<uint64_t>(kUkeGunyahStageGetHypRes) << 16) |
                   (static_cast<uint64_t>(rc ? rc : rmErr) & 0xffffu);
@@ -1342,18 +1439,55 @@ IOReturn uke_gunyah_vm_start(UkeGunyahVm *vm, uint64_t dtbOffset, uint64_t dtbSi
     return kIOReturnSuccess;
 }
 
-IOReturn uke_gunyah_vm_vcpu_run(UkeGunyahVm *vm, uint64_t in3[3], uint64_t out5[5]) {
-    if (!vm || !out5 || !vm->started || vm->vcpuCapId == 0) return kIOReturnNotReady;
+IOReturn uke_gunyah_vm_vcpu_run_ex(UkeGunyahVm *vm, uint32_t vcpuIdx,
+                                   uint64_t in3[3], uint64_t out5[5]) {
+    if (!vm || !out5 || !vm->started) return kIOReturnNotReady;
+    if (vcpuIdx >= vm->vcpuCount || vm->vcpuCaps[vcpuIdx] == 0) return kIOReturnBadArgument;
+    const uint64_t cap = vm->vcpuCaps[vcpuIdx];
     const uint64_t d0 = in3 ? in3[0] : 0ULL;
     const uint64_t d1 = in3 ? in3[1] : 0ULL;
     const uint64_t d2 = in3 ? in3[2] : 0ULL;
-    const SmcccRes vr = callHyp(gEnv.useSmc, kGhVcpuRun, vm->vcpuCapId, d0, d1, d2);
-    vm->lastVcpuState = vr.a1;
+    const SmcccRes vr = callHyp(gEnv.useSmc, kGhVcpuRun, cap, d0, d1, d2);
+    if (vcpuIdx == 0) __atomic_store_n(&vm->lastVcpuState, vr.a1, __ATOMIC_RELAXED);
     out5[0] = vr.a0;
     out5[1] = vr.a1;
     out5[2] = vr.a2;
     out5[3] = vr.a3;
     out5[4] = vr.a4;
+    return kIOReturnSuccess;
+}
+
+IOReturn uke_gunyah_vm_vcpu_run(UkeGunyahVm *vm, uint64_t in3[3], uint64_t out5[5]) {
+    return uke_gunyah_vm_vcpu_run_ex(vm, 0u, in3, out5);
+}
+
+IOReturn uke_gunyah_vm_get_resources(UkeGunyahVm *vm, uint64_t out4[4]) {
+    if (!vm || !out4 || !vm->started) return kIOReturnNotReady;
+    out4[0] = vm->vcpuCount;
+    out4[1] = vm->doorbellTxCount;
+    out4[2] = 0x2ULL; // ABI v2 flags (bit1 = MEM_APPEND + Doorbell + Multi-vCPU)
+    out4[3] = UKE_GUNYAH_MAX_SHM_SIZE;
+    return kIOReturnSuccess;
+}
+
+IOReturn uke_gunyah_vm_doorbell_ring(UkeGunyahVm *vm, uint64_t key, uint64_t mask,
+                                     uint64_t *hypErrOut) {
+    if (!vm || !vm->started) return kIOReturnNotReady;
+    uint64_t cap = 0;
+    if (key & UKE_GUNYAH_BELL_BY_LABEL_BIT) {
+        const uint32_t wantLabel = static_cast<uint32_t>(key & 0xffffffffULL);
+        for (uint32_t i = 0; i < vm->doorbellTxCount; ++i) {
+            if (vm->doorbellTxLabels[i] == wantLabel) {
+                cap = vm->doorbellTxCaps[i];
+                break;
+            }
+        }
+    } else if (key < vm->doorbellTxCount) {
+        cap = vm->doorbellTxCaps[key];
+    }
+    if (cap == 0) return kIOReturnNotFound;
+    const SmcccRes res = callHyp(gEnv.useSmc, kGhDoorbellSend, cap, mask ? mask : 1ULL, 0ULL, 0ULL);
+    if (hypErrOut) *hypErrOut = res.a0;
     return kIOReturnSuccess;
 }
 
@@ -1493,7 +1627,7 @@ void probeThread(void *arg, wait_result_t) {
     // Pre-reserve contiguous physical RAM pool at early boot (default 64 MiB) before macOS fragments RAM.
     unsigned poolMb = 64u;
     PE_parse_boot_argn("gunyah-pool-mb", &poolMb, sizeof(poolMb));
-    if (poolMb > 96u) poolMb = 96u;
+    if (poolMb > 256u) poolMb = 256u;
     if (gEnv.ready && poolMb >= 2u) {
         const uint64_t targetBytes = static_cast<uint64_t>(poolMb) * 1024ULL * 1024ULL;
         const uint64_t candSizes[6] = {

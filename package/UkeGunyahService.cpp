@@ -34,6 +34,9 @@ IOReturn uke_gunyah_vm_load(UkeGunyahVm *vm, uint64_t guestOffset, uint64_t user
 IOReturn uke_gunyah_vm_start(UkeGunyahVm *vm, uint64_t dtbOffset, uint64_t dtbSize, uint64_t entryOffset,
                              uint64_t out4[4]);
 IOReturn uke_gunyah_vm_vcpu_run(UkeGunyahVm *vm, uint64_t in3[3], uint64_t out5[5]);
+IOReturn uke_gunyah_vm_vcpu_run_ex(UkeGunyahVm *vm, uint32_t vcpuIdx, uint64_t in3[3], uint64_t out5[5]);
+IOReturn uke_gunyah_vm_get_resources(UkeGunyahVm *vm, uint64_t out4[4]);
+IOReturn uke_gunyah_vm_doorbell_ring(UkeGunyahVm *vm, uint64_t key, uint64_t mask, uint64_t *hypErrOut);
 IOReturn uke_gunyah_vm_destroy(UkeGunyahVm *vm, uint64_t out2[2]);
 IOBufferMemoryDescriptor *uke_gunyah_vm_retain_shm(UkeGunyahVm *vm);
 }
@@ -59,15 +62,24 @@ class UkeGunyahUserClient : public IOUserClient {
     UkeGunyahService *fOwner = nullptr;
     IOLock *fLock = nullptr;
     UkeGunyahVm *fVm = nullptr;
+    volatile uint32_t fActiveHypCalls = 0;
+    volatile bool fStopping = false;
 
     void destroyVmLocked(uint64_t out2[2]) {
         if (!fVm) {
             if (out2) { out2[0] = 0; out2[1] = 0; }
             return;
         }
+        __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
         UkeGunyahVm *vm = fVm;
         fVm = nullptr;
+        IOLockUnlock(fLock);
+        for (int i = 0; i < 200 && __atomic_load_n(&fActiveHypCalls, __ATOMIC_ACQUIRE) > 0; ++i) {
+            IOSleep(5);
+        }
+        IOLockLock(fLock);
         uke_gunyah_vm_destroy(vm, out2);
+        __atomic_store_n(&fStopping, false, __ATOMIC_RELEASE);
     }
 
     static IOReturn sGetCaps(OSObject *, void *, IOExternalMethodArguments *args) {
@@ -129,12 +141,66 @@ class UkeGunyahUserClient : public IOUserClient {
         if (!self || !self->fLock || !args || args->scalarInputCount < 3 || args->scalarOutputCount < 5)
             return kIOReturnBadArgument;
         IOLockLock(self->fLock);
+        UkeGunyahVm *vm = self->fVm;
+        if (!vm || __atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE)) {
+            IOLockUnlock(self->fLock);
+            return kIOReturnNotOpen;
+        }
+        __atomic_add_fetch(&self->fActiveHypCalls, 1u, __ATOMIC_ACQ_REL);
+        IOLockUnlock(self->fLock);
+        IOReturn kr = uke_gunyah_vm_vcpu_run(vm, const_cast<uint64_t *>(args->scalarInput), args->scalarOutput);
+        __atomic_sub_fetch(&self->fActiveHypCalls, 1u, __ATOMIC_ACQ_REL);
+        return kr;
+    }
+
+    static IOReturn sVcpuRunEx(OSObject *target, void *, IOExternalMethodArguments *args) {
+        auto *self = static_cast<UkeGunyahUserClient *>(target);
+        if (!self || !self->fLock || !args || args->scalarInputCount < 4 || args->scalarOutputCount < 5)
+            return kIOReturnBadArgument;
+        IOLockLock(self->fLock);
+        UkeGunyahVm *vm = self->fVm;
+        if (!vm || __atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE)) {
+            IOLockUnlock(self->fLock);
+            return kIOReturnNotOpen;
+        }
+        __atomic_add_fetch(&self->fActiveHypCalls, 1u, __ATOMIC_ACQ_REL);
+        IOLockUnlock(self->fLock);
+        uint64_t in3[3] = {args->scalarInput[1], args->scalarInput[2], args->scalarInput[3]};
+        IOReturn kr = uke_gunyah_vm_vcpu_run_ex(vm, static_cast<uint32_t>(args->scalarInput[0]),
+                                                in3, args->scalarOutput);
+        __atomic_sub_fetch(&self->fActiveHypCalls, 1u, __ATOMIC_ACQ_REL);
+        return kr;
+    }
+
+    static IOReturn sGetVmResources(OSObject *target, void *, IOExternalMethodArguments *args) {
+        auto *self = static_cast<UkeGunyahUserClient *>(target);
+        if (!self || !self->fLock || !args || args->scalarOutputCount < 4)
+            return kIOReturnBadArgument;
+        IOLockLock(self->fLock);
         if (!self->fVm) {
             IOLockUnlock(self->fLock);
             return kIOReturnNotOpen;
         }
-        IOReturn kr = uke_gunyah_vm_vcpu_run(self->fVm, const_cast<uint64_t *>(args->scalarInput), args->scalarOutput);
+        IOReturn kr = uke_gunyah_vm_get_resources(self->fVm, args->scalarOutput);
         IOLockUnlock(self->fLock);
+        return kr;
+    }
+
+    static IOReturn sDoorbellRing(OSObject *target, void *, IOExternalMethodArguments *args) {
+        auto *self = static_cast<UkeGunyahUserClient *>(target);
+        if (!self || !self->fLock || !args || args->scalarInputCount < 2 || args->scalarOutputCount < 1)
+            return kIOReturnBadArgument;
+        IOLockLock(self->fLock);
+        UkeGunyahVm *vm = self->fVm;
+        if (!vm || __atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE)) {
+            IOLockUnlock(self->fLock);
+            return kIOReturnNotOpen;
+        }
+        __atomic_add_fetch(&self->fActiveHypCalls, 1u, __ATOMIC_ACQ_REL);
+        IOLockUnlock(self->fLock);
+        IOReturn kr = uke_gunyah_vm_doorbell_ring(vm, args->scalarInput[0], args->scalarInput[1],
+                                                  &args->scalarOutput[0]);
+        __atomic_sub_fetch(&self->fActiveHypCalls, 1u, __ATOMIC_ACQ_REL);
         return kr;
     }
 
@@ -158,7 +224,8 @@ public:
     bool start(IOService *provider) override {
         fOwner = OSDynamicCast(UkeGunyahService, provider);
         if (!fOwner || !IOUserClient::start(provider)) return false;
-        setProperty(kIOUserClientDefaultLockingKey, kOSBooleanTrue);
+        // Do not set kIOUserClientDefaultLockingKey: multi-vCPU threads & doorbell rings
+        // must execute concurrently; fLock + fActiveHypCalls serialize VM lifecycle safely.
         return true;
     }
 
@@ -205,12 +272,15 @@ public:
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                             IOExternalMethodDispatch *, OSObject *, void *) override {
         static const IOExternalMethodDispatch methods[kUkeGunyahSelCount] = {
-            {&UkeGunyahUserClient::sGetCaps,    0, 0, 6, 0},
-            {&UkeGunyahUserClient::sCreateVm,   3, 0, 4, 0},
-            {&UkeGunyahUserClient::sLoadRegion, 3, 0, 0, 0},
-            {&UkeGunyahUserClient::sStartVm,    3, 0, 4, 0},
-            {&UkeGunyahUserClient::sVcpuRun,    3, 0, 5, 0},
-            {&UkeGunyahUserClient::sDestroyVm,  0, 0, 2, 0},
+            {&UkeGunyahUserClient::sGetCaps,        0, 0, 6, 0},
+            {&UkeGunyahUserClient::sCreateVm,       3, 0, 4, 0},
+            {&UkeGunyahUserClient::sLoadRegion,     3, 0, 0, 0},
+            {&UkeGunyahUserClient::sStartVm,        3, 0, 4, 0},
+            {&UkeGunyahUserClient::sVcpuRun,        3, 0, 5, 0},
+            {&UkeGunyahUserClient::sDestroyVm,      0, 0, 2, 0},
+            {&UkeGunyahUserClient::sVcpuRunEx,      4, 0, 5, 0},
+            {&UkeGunyahUserClient::sGetVmResources, 0, 0, 4, 0},
+            {&UkeGunyahUserClient::sDoorbellRing,   2, 0, 1, 0},
         };
         if (!fOwner) return kIOReturnNotAttached;
         if (selector >= kUkeGunyahSelCount) return kIOReturnUnsupported;

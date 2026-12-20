@@ -34,6 +34,13 @@ typedef struct {
 } uke_hv_caps_t;
 
 typedef struct {
+    uint64_t vcpu_count;
+    uint64_t doorbell_tx_count;
+    uint64_t flags;
+    uint64_t max_shm_size;
+} uke_hv_vm_resources_t;
+
+typedef struct {
     int64_t  hyp_err;
     uint64_t state;
     uint64_t d0;
@@ -143,6 +150,49 @@ static inline kern_return_t uke_hv_vcpu_run(uke_hv_vm_t *vm,
         ex->d1      = out[3];
         ex->d2      = out[4];
     }
+    return kr;
+}
+
+static inline kern_return_t uke_hv_vcpu_run_ex(uke_hv_vm_t *vm, uint32_t vcpu_idx,
+                                               uint64_t in_d0, uint64_t in_d1, uint64_t in_d2,
+                                               uke_hv_vcpu_exit_t *ex) {
+    uint64_t in[4] = {(uint64_t)vcpu_idx, in_d0, in_d1, in_d2};
+    uint64_t out[5] = {0};
+    uint32_t out_cnt = 5;
+    kern_return_t kr = IOConnectCallScalarMethod(vm->conn, kUkeGunyahSelVcpuRunEx,
+                                                 in, 4, out, &out_cnt);
+    if (kr == KERN_SUCCESS && ex) {
+        ex->hyp_err = (int64_t)out[0];
+        ex->state   = out[1];
+        ex->d0      = out[2];
+        ex->d1      = out[3];
+        ex->d2      = out[4];
+    }
+    return kr;
+}
+
+static inline kern_return_t uke_hv_get_vm_resources(uke_hv_vm_t *vm, uke_hv_vm_resources_t *res) {
+    uint64_t out[4] = {0};
+    uint32_t out_cnt = 4;
+    kern_return_t kr = IOConnectCallScalarMethod(vm->conn, kUkeGunyahSelGetVmResources,
+                                                 NULL, 0, out, &out_cnt);
+    if (kr == KERN_SUCCESS && res) {
+        res->vcpu_count        = out[0];
+        res->doorbell_tx_count = out[1];
+        res->flags             = out[2];
+        res->max_shm_size      = out[3];
+    }
+    return kr;
+}
+
+static inline kern_return_t uke_hv_doorbell_ring(uke_hv_vm_t *vm, uint64_t label_or_idx,
+                                                 uint64_t irq_mask, int64_t *hyp_err_out) {
+    uint64_t in[2] = {label_or_idx, irq_mask ? irq_mask : 1ULL};
+    uint64_t out[1] = {0};
+    uint32_t out_cnt = 1;
+    kern_return_t kr = IOConnectCallScalarMethod(vm->conn, kUkeGunyahSelDoorbellRing,
+                                                 in, 2, out, &out_cnt);
+    if (hyp_err_out) *hyp_err_out = (int64_t)out[0];
     return kr;
 }
 

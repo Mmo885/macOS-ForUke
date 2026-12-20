@@ -1,74 +1,127 @@
-# macOS-ForUke
+# macOS-ForUke (Xiaomi Pad 7 / POCO Pad X1 · `uke`, SM7675)
 
-Device repository for **Xiaomi Pad 7 / POCO Pad X1 (`uke`, Qualcomm SM7675 "Cliffs7", Adreno 732, 8 GiB RAM)** running **macOS 27.3 (`26C5035r`, profile `macos-27.3-uke`)** through UEFI + UniXNU with a 4 KiB `arm64e`/PAC XNU kernel.
+[简体中文](README.zh-CN.md)
 
-## Current Hardware-Verified Status (2026-12-14 · `bt267d`)
-
-| Area | Status | Hardware Evidence (`bt202i`–`bt267d`) |
-| --- | --- | --- |
-| **Memory (8 GiB Device)** | ✅ **7.20 GiB usable** | Dynamic memory reclaim (`DarwinBoot@59fcf5d` + `.lzma` + `BsData` high-window fix + low-bank outside memory adoption + `trust_ui_vm`/`oem_vm`/`mpss` reclaim): `hw.memsize = 7,734,411,264` B (**7.203 GiB / 7.73 GB**, 90.0% of 8 GiB RAM, +2.45 GiB over 4.75 GiB) |
-| **Storage (UFSHCI 4.0 MCQ)** | ✅ **3.22 GB/s read** | Native 8-queue lock-free UFSHCI 4.0 MCQ engine (`drivers/ShengUfs/UfsMcq.h`, `gear=5/5 lanes=2/2 ver=0x400 mcq=1 wb=1/6144`): `SEQ 1M QD=24` read **3215.5 MB/s**, `QD=16` write **2845.7 MB/s**, 4K random read **80,298 IOPS** (`F_NOCACHE`); opt-out `native-ufs-mcq=0` |
-| **GPU, NativeMetalV2 & LLCC** | ✅ Hardware-verified | Adreno 732 (`0x43030b00`) running `UniXNU/NativeMetal` PR #73 (`aaaa1f9b`, A732 + `safe_constlen`, Minecraft 100–120 FPS & macOS UI SYSMEM/UBWC 4.0/LRZ optimizations) + **SM7675 LLCC 3.2 MiB system cache** (`ver=0x5000000 banks=4 SCID9=3200KiB SCID11=256KiB GBIF=2500/1294a529 fail=0/0/0`, opt-out `gpu-llcc=0`) + SM7675 Iris 3.0 VPU (`kern.vt_paravirt=2`) |
-| **120 Hz Display, P3 & Backlight** | ✅ Hardware-verified | `UniXNU/GopFramebuffer` PR #15 (`f39d82b4` + `uke` dynamic GOP / Display P3 / kernel-native `swapSubmit()` backlight `15%–90%` without userspace JS bridge) + `Adreno740` lock-free ring fence (`WindowServer` idle **1.8%–3.6%**, `120.0 Hz`) |
-| **Low-Latency Audio & Mic** | ✅ Hardware-verified | 4×FS19xx quad speakers (`LPAIF_VA` 4ch TDM) + WCD939x SoundWire built-in mic (`Transport: Built-in`, `48 kHz`); `UkeAudioProbe` low-latency tuning (`period=96`, `inflight=3`, `lead=1152` ≈ ~30 ms total latency, DSP thread `MAXPRI_KERNEL`, override via `audio-lead-ms`) |
-| **CPU / GPU Adaptive DVFS** | ✅ Hardware-verified | Interactive-burst + smooth-idle balance: Cortex-X4 2.8 GHz boost (85°C thermal cap) + rendering floor (CPU 85% / GPU `l9` ~850 MHz) on touch/trackpad/keyboard; smoothly drops to CPU `691/576 MHz` and GPU `l3` (~450–500 MHz) after 1 s idle |
-| **Wi-Fi, AWDL (`awdl0`) & BT** | ✅ Hardware-verified | WCN6750 (`ath11k` AHB) with **WB-IS cached-coherent DMA** (`err=0, dropped=0`, 32 MiB SSH stream **18.3–21.9 MB/s**) + `Ath12kWifi#18` datapath (2048-slot TX ring, 2560 B DMA pool, `skb_pool` 2048, `4 ms` slice) + **`awdl0` (`status: active`, `fe80::`, `wifip2pd`/`sharingd` live, STA coexistence >99% home airtime, opt-out `awdl=0`)** + `QcaBluetooth` (3 Mbaud continuous BT audio) |
-| **Keyboard Cover & 120 Hz Trackpad** | ✅ Hardware-verified | `nanosic,803` / `WN8030` + stock QTEE `devauth` auth + `UkeMagicTrackpad` direct to native `AppleMultitouchDriver` with `120.0 Hz` (`+8333 us`) VSync-aligned timestamps |
-| **True Deep Sleep & Lid Wake** | ✅ Hardware-verified | Continuous deep sleep (`CPU 1->0`), lid hall-sensor gating (2-frame wake flip gate, zero artifacts), touch mute while closed, automatic Wi-Fi resume |
-| **GUI Auth & SEP (`MinimalAppleACM` / `MinimalAppleSEP`)** | ✅ Hardware-verified | Fail-Closed software `AppleCredentialManager` (`acm=3`, 300 s monotonic TTL) + `MinimalAppleSEP` (`sep=3`, read-only `QTEE + UFS RPMB backend=3`, `AppleKeyStore` `sel=17/35/42/142`) |
-| **Battery, Fast Charge & Logs** | ✅ Hardware-verified | MiPPS 29W charge pump + `AppleSmartBatteryPack` + `ArmDTRamNvramController` + `userdata` tail 32 MiB persistent log (`log=1` / `sheng-log=1`) |
+UniXNU format-2 device repository for running **macOS 27.3 (`26C5035r`, profile `macos-27.3-uke`)** natively on **Xiaomi Pad 7 / POCO Pad X1 (`uke`, Qualcomm SM7675 / Snapdragon 7+ Gen 3, Adreno 732, 8 GiB RAM, 11.2" 3200×2136 144 Hz LCD)** via UEFI.
 
 ---
 
-## 1. Repository Architecture
+## Hardware Verification Status (2026-12-20 · `exp16k-r11`)
+
+| Area | Status | Hardware Evidence (`exp16k-r11` / `bt267d`–`bt317`) |
+| --- | --- | --- |
+| **Native 16 KiB Kernel & 32 KiB Stacks** | ✅ Hardware-verified | Native `ARM_PGSHIFT=14` (`hw.pagesize = 16384`, `TG0=2 / TG1=1 / T0SZ=T1SZ=17`) + 32 KiB kernel stacks (`kernel_stack_pages=2`) + 4 KiB GPU SMMU & 4 KiB Gunyah/Linux mixed-granule isolation |
+| **Memory (7.19 GiB) & Swap Policy** | ✅ Hardware-verified | `hw.memsize = 7,717,634,048` B (**7.19 GiB** usable on 8 GiB device) + official 8/8 UniXNU macOS memory/swap policies (`vm_compression_limit=163840` 2.5 GiB cap, `vm.swapin_iotier_boost=1` `TIER0` UFS swap-in boost, `macos-jetsam-swap-policy`, encrypted APFS swap on UFS 4.0) |
+| **GPU, NativeMetal V2 & End-to-End UBWC 4.0** | ✅ Hardware-verified | Adreno 732 (`0x43030b00`) running `UniXNU/NativeMetal@82c2454f + PR #81` + SM7675 `UkeDpu9Backend` end-to-end UBWC 4.0 direct scanout (`dpu-ubwc=2`, `MDSS_UBWC_DEC=0x40030001`, `errs=0`, 2-pipe unified topology eliminating boot flash) + 3.2 MiB LLCC + Iris 3.0 VPU |
+| **144 Hz VFP Display, HiDPI & Auto-Rotation** | ✅ Hardware-verified | `GopFramebuffer` PR #18 (`protectionBits()=0`) & PR #19 + 7-tier VFP zero-glitch refresh switching (`30/48/50/60/90/120/144 Hz`, `UkeAutoDfps`) + 5-tier 2× HiDPI + Display P3 + kernel-native backlight (`15%–90%`) + 4-way gravity auto-rotation |
+| **CPU / L3 / GPU Adaptive Scheduling** | ✅ Hardware-verified | SM7675 big.LITTLE dynamic recommended cores (`sched_perfcontrol_update_recommended_cores`) + dynamic EPSS L3 frequency scaling (`kern.unixnu_cpu_sched`) + 9-tier Adreno 732 DCVS (`500–950 MHz`) with `tsens1` 90–95°C thermal control (`kern.unixnu_gpu_dcvs`) |
+| **Storage (UFSHCI 4.0 MCQ)** | ✅ Hardware-verified | Native 8-queue lock-free UFSHCI 4.0 MCQ (`ShengUfs#21` 16K page-aligned verification, `SEQ 1M` read **3.22 GB/s**, write **2.85 GB/s**, 4K random read **80k IOPS**) |
+| **Audio & Built-in Mic** | ✅ Hardware-verified | 4×FS19xx quad built-in speakers (`LPAIF_VA` 4ch TDM) + WCD939x SoundWire built-in mic (`48 kHz`, low-latency ~30 ms) |
+| **Wi-Fi, AWDL (`awdl0`) & Bluetooth** | ✅ Hardware-verified | WCN6750 (`ath11k` AHB, WB-IS coherent DMA, `Ath12kWifi#18` datapath) + `awdl0` (`wifip2pd`/`sharingd` live) + `QcaBluetooth` (3 Mbaud BT audio) |
+| **Keyboard Cover, Trackpad & Power** | ✅ Hardware-verified | `nanosic,803` / `WN8030` (`devauth` TA in `__UNIXNU_RO,__firmware`) + native `AppleMultitouchDriver` 120 Hz trackpad + true deep sleep / magnetic lid wake + clean reboot & battery-only shutdown |
+| **GUI Auth & SEP (`MinimalAppleACM` / `MinimalAppleSEP`)** | ✅ Hardware-verified | Fail-Closed `AppleCredentialManager` (`acm=3`, 300 s TTL) + `MinimalAppleSEP` (`sep=3`, read-only `QTEE + UFS RPMB backend=3`, `AppleKeyStoreState#4`) + OpenDirectory PBKDF2 auto-sync (`tools/sep/`) |
+| **Gunyah EL2 Virtualization (`uke-vmm`)** | ✅ Hardware-verified | Native SM7675 Gunyah EL2 control plane (`UkeGunyahService` ABI v2: 512 MiB `MEM_APPEND`, 16 MiB `MEM_SHARE` DMA pool, multi-vCPU SMP, Doorbell IRQ) booting 4 KiB ARM64 Alpine Linux 6.12 + `fastfetch` inside 16 KiB macOS terminal |
+
+---
+
+## 1. Post-Install Setup & FAQ (Important!)
+
+### A. Fixing Password Change (`passwd` / System Settings fails with `AKS Code: e00002c7`)
+
+On a freshly seeded macOS 27.3 `unixnu` admin account, `opendirectoryd` considers the user eligible for **SecureToken** and attempts to create the first hardware SecureToken/LocalPolicy AKS verifier during password change, which fails with `0xe00002c7 (kIOReturnUnsupported)` (`ODErrorCredentialsOperationFailed`).
+
+**Fix (run once in macOS Terminal on the tablet):**
+```sh
+sudo dscl . -append /Users/unixnu AuthenticationAuthority ";DisabledTags;SecureToken"
+```
+After running this command, both **System Settings → Change Password** and CLI `passwd` work normally without manually editing `ShadowHashData`.
+
+### B. Enabling `MinimalAppleACM` + `MinimalAppleSEP` Password Sync (`acm=3 sep=3`)
+
+If you boot with `acm=3 sep=3` (for GUI authorization prompts and `keybag 3` verification), install the companion OpenDirectory sync daemon (`tools/sep/`) so `MinimalAppleSEP` automatically tracks your macOS login password hash (PBKDF2-SHA512, zero plaintext stored):
+
+```sh
+# On the tablet (requires Command Line Tools / clang):
+clang -O2 -Wall -framework IOKit -framework CoreFoundation \
+    tools/sep/uke-sep-tool.c -o /usr/local/bin/uke-sep-tool
+sudo codesign -s - -f /usr/local/bin/uke-sep-tool
+
+sudo cp tools/sep/com.uke.sep-sync.plist /Library/LaunchDaemons/
+sudo chown root:wheel /Library/LaunchDaemons/com.uke.sep-sync.plist
+sudo chmod 644 /Library/LaunchDaemons/com.uke.sep-sync.plist
+sudo launchctl bootstrap system /Library/LaunchDaemons/com.uke.sep-sync.plist
+
+# Verify status
+sudo /usr/local/bin/uke-sep-tool status
+```
+
+### C. Running ARM64 Linux via Gunyah EL2 (`uke-vmm`)
+
+Boot with `gunyah-probe=1` (reserves a 64 MiB early-boot contiguous RAM pool; tune via `gunyah-pool-mb=<N>` or disable with `gunyah-pool-mb=0`), then build `uke-vmm` on the tablet:
+
+```sh
+clang -O2 -Wall -Wextra -pthread -framework IOKit -framework CoreFoundation \
+    tools/gunyah/uke-vmm.c -o /usr/local/bin/uke-vmm
+sudo codesign -s - -f /usr/local/bin/uke-vmm
+
+# Check capabilities & run built-in EL1 selftest
+/usr/local/bin/uke-vmm info
+/usr/local/bin/uke-vmm selftest
+
+# Boot 2-vCPU ARM64 Alpine Linux (press Ctrl-A then X to force exit, or run `poweroff -f`)
+/usr/local/bin/uke-vmm linux /Users/Shared/linux/Image \
+    --initrd /Users/Shared/linux/initramfs.cpio.gz \
+    --mem-mb 64 --cpus 2
+```
+
+### D. Useful Kernel Boot-Args & Live Telemetry
+
+- **Recommended extra boot-args**: `gpu-metal=2 dpu-ubwc=2 acm=3 sep=3 gunyah-probe=1`
+- **Live diagnostics sysctls**:
+  ```sh
+  sysctl hw.pagesize hw.memsize hw.unixnu_dpu_ubwc_scanout \
+         kern.unixnu_dpu9_ubwc_diag kern.unixnu_gpu_dcvs kern.unixnu_cpu_sched \
+         vm.swapusage vm.swapin_iotier_boost vm.swapin_iotier_grants
+  ```
+
+---
+
+## 2. Repository Architecture
 
 This repository is the **device** layer for `uke` in the UniXNU format-2 layout (`schema_version = 2`):
 
-- `board.toml`: OS profile (`macos-27.3-uke`), component selection, dynamic memory window / outside-memory exclusion map, payload & ADT configuration, kernel boot arguments.
-- `feeds.toml`: Pinned upstream / local module revisions (`IOStorageFamily`, `sm7675`, `GopFramebuffer`, `AdrenoMetal`, `Adreno740`, `ShengUfs`, `Ath12kWifi`, `QcaBluetooth`, `QcomDwc3`, etc.).
-- `dts/uke.dts`: SM7675 / `uke` device tree (`dram_base = 0x80000000`, `dram_size = 0x80000000` for full low+high bank outside-memory adoption).
-- `package/`: board-side kernel probes & drivers (`UkeAudioProbe.cpp`, `GpuPowerProbe.cpp`, `GpuLlcc.h`, `CpuFreqProbe.cpp`, `ShengEthernet.cpp`, `WifiAth11k.cpp`, `WifiNet.cpp`, `WifiAwdl.{cpp,h}`, `KeyboardCover.cpp`, `AppleARMBacklight.cpp`, `UkeSleep.cpp`, `minimal-appleacm/`, `minimal-applesep/`, `UkeLastLog.c`, etc.).
-- `drivers/`: board-side driver trees (`Adreno740`, `ArmCpu`, `Ath12kWifi`, `ShengUfs`, `NativeNovatekTouch`, `QcaBluetooth`, `QcomDwc3`, `QcomIris`, etc.).
-- `scripts/` & `.github/workflows/`: Linux cross-build & GitHub Actions macOS CI workflows.
+- `board.toml` / `feeds.toml` / `dts/uke.dts`: Board profile (`macos-27.3-uke`), pinned module revisions, SM7675 DTS, dynamic memory exclusion/outside-memory map.
+- `package/`: Board-side kernel probes & drivers (`UkeDpu9Backend.cpp`, `UkeDpu9Sysctl.c`, `UkeGunyah{Abi.h,Probe.cpp,Service.cpp}`, `GpuPowerProbe.cpp`, `CpuFreqProbe.cpp`, `UkeAudioProbe.cpp`, `WifiAth11k.cpp`, `WifiAwdl.{cpp,h}`, `KeyboardCover.cpp`, `AppleARMBacklight.cpp`, `UkeSleep.cpp`, `minimal-appleacm/`, `minimal-applesep/`, etc.).
+- `drivers/`: Board-side driver trees (`Adreno740`, `GopFramebuffer`, `ShengUfs`, `ArmCpu`, `Ath12kWifi`, `NativeNovatekTouch`, `QcaBluetooth`, `QcomDwc3`, `QcomIris`, etc.).
+- `patches/exp-16k/`: 16 KiB macOS XNU & driver patch series (`macos-swapin-io-priority`, `macos-jetsam-swap-policy`, `cshash-timebase-fixup-revalidation`, `aksstate-pr4-code`).
+- `tools/sep/` & `tools/gunyah/`: Userspace companions (`uke-sep-tool`, `com.uke.sep-sync.plist`, `uke-vmm`, `uke_hv.h`, `virtio_blk.h`).
+- `.github/workflows/` & `.github/patches/`: GitHub Actions macOS CI workflows (including `NativeAdrenoMetalV2` A732 + PR #81 builds).
 
 ### Related Repositories
 
-| Layer | Repository | Branch / Role |
-| --- | --- | --- |
-| **Core** | [`TongHuaQWQ/UniXNU`](https://github.com/TongHuaQWQ/UniXNU) (fork of [`UniXNU/UniXNU`](https://github.com/UniXNU/UniXNU)) | `macos` — `./unixnu` build driver & `macos-27.3-uke` XNU patch series |
-| **Device** | [`TongHuaQWQ/macOS-ForUke`](https://github.com/TongHuaQWQ/macOS-ForUke) (this repo) | `main` / `bluetooth-on-macos` — `uke` board config, DTS, drivers & probes |
-| **Bootloader** | [`TongHuaQWQ/DarwinBoot`](https://github.com/TongHuaQWQ/DarwinBoot) (fork of [`UniXNU/DarwinBoot`](https://github.com/UniXNU/DarwinBoot)) | `r16-uke` — `DarwinBoot@59fcf5d` + `.lzma` loader + `BsData` high-window sizing fix |
-| **SoC** | [`Allenwdk/UniXNU-sm7675-common`](https://github.com/Allenwdk/UniXNU-sm7675-common) | SM7675 shared SoC platform layer |
-| **UEFI** | [`Allenwdk/uefi-uke`](https://github.com/Allenwdk/uefi-uke) (Mu-Silicium fork) | `uke` UEFI firmware (`SILICIUM_UEFI.fd` + `MemoryMapLib.c` reclaiming `trust_ui_vm`/`oem_vm`/`mpss`) |
-| **Community Drivers** | [`TongHuaQWQ/MinimalAppleACM`](https://github.com/TongHuaQWQ/MinimalAppleACM) · [`TongHuaQWQ/ShengUfs`](https://github.com/TongHuaQWQ/ShengUfs) | Standalone `MinimalAppleACM` & UFSHCI 4.0 MCQ PR branch (`feat/ufs4-mcq-engine`) |
+- **Core**: `UniXNU/UniXNU` / `TongHuaQWQ/UniXNU`
+- **Device**: `TongHuaQWQ/macOS-ForUke` (this repo)
+- **Bootloader**: `TongHuaQWQ/DarwinBoot` (`r16-uke` with `.lzma` & 32 MiB 16K alignment)
+- **SoC**: `Allenwdk/UniXNU-sm7675-common`
+- **UEFI**: `Allenwdk/uefi-uke`
+- **Community Drivers**: `TongHuaQWQ/MinimalAppleACM`, `TongHuaQWQ/MinimalAppleSEP`
 
 ---
 
-## 2. Official UniXNU Build & GitHub Actions Reproducibility
-
-This repository aligns with the [UniXNU Building & Reproducibility](https://unixnu.com/zh/building#%E5%8F%AF%E5%A4%8D%E7%8E%B0%E6%80%A7) model:
-
-- **GitHub Actions macOS runners** (`.github/workflows/build-kernel.yml`, `build-kernel-min.yml`, `build-macos27-gpu-addon.yml`, `build-data-seed.yml`, `build-macos27-bt-helpers.yml`):
-  - `build-macos27-gpu-addon.yml` is verified on `macos-26` runners (e.g., building `NativeAdrenoMetalV2` from `UniXNU/NativeMetal` PR #73 `aaaa1f9b` + A732 adaptation).
-  - Full kernel/payload CI requires repository secrets (`UNIXNU_UNIQUE_CHIP_ID`) and clean commit pins in `feeds.toml` / `unixnu.lock` (no local-only unpushed patches).
-- **Reproducibility Lock-In Status (2026-12-14 · `bt267d`)**:
-  - [x] `bt261`–`bt267d` device-tree / `package/` / `drivers/` changes audited, debug boot-args (`amfi_get_out_of_my_way=1`, `lp-sip0`, serials) stripped, and pushed to `TongHuaQWQ/macOS-ForUke`.
-  - [x] `GopFramebuffer` (`f39d82b4` + 68-line `uke` deltas: dynamic boot FB IOVA/stride, Display-P3 chromaticity, `swapSubmit`/`setBrightnessGated` backlight hooks) vendored under `drivers/GopFramebuffer` and pinned in `feeds.toml`.
-  - [x] Both XNU kernel patches persisted under `patches/xnu-12377/` and registered in `patches/xnu/series` (`macos-corebrightness-physical-blcontrol.patch` + `macos-awdl-wifip2pd-unblock.patch`).
-  - [x] Host-relative `local = "../UniXNU-sm7675-common"` removed from `feeds.toml` (host overrides belong in git-ignored `local.toml`).
-
-### Local Build & Flash Overview
+## 3. Build & Flash Overview
 
 ```sh
-# 1. Payload, Firmware & Paired Images
+# 1. Build prelinked kernel, payload & vendor_boot
 ./unixnu build prelink -D ../macOS-ForUke
 ./unixnu build payload -D ../macOS-ForUke --kernel <kernel.macho> \
     --owner-trust-cache <trustcache> --data-ramdisk <data-ramdisk.img> \
-    --gpu-addon <gpuaddon> --unique-chip-id <HEX>
+    --gpu-addon <gpuaddon> --unique-chip-id <HEX> \
+    --kernel-arg gpu-metal=2 --kernel-arg dpu-ubwc=2 \
+    --kernel-arg acm=3 --kernel-arg sep=3 --kernel-arg gunyah-probe=1
 ./unixnu vendor_boot -D ../macOS-ForUke --stock <stock-vendor_boot_a.img> \
     --ramdisk <payload.img> -o vendor_boot_round-<tag>.img
 
-# 2. Flash Paired Images (do NOT erase userdata unless rebuilding root/Data)
+# 2. Flash paired images (do NOT erase userdata unless rebuilding root/Data)
 fastboot --set-active=a
 fastboot flash boot_a        boot-round-<tag>.img
 fastboot flash vendor_boot_a vendor_boot_round-<tag>.img
@@ -76,7 +129,6 @@ fastboot reboot
 ```
 
 To restore stock Android / TWRP:
-
 ```sh
 fastboot flash boot_a        stock-boot_a.img
 fastboot flash vendor_boot_a stock-vendor_boot_a.img
@@ -85,15 +137,6 @@ fastboot reboot
 
 ---
 
-## 3. Known Gaps & Next Steps
-
-1. **AirDrop over-the-air transfer verification**: `awdl0` is `status: active` with live PSF/MIF/Service TLV TX; verify end-to-end file transfer with an iPhone/Mac (or Linux OWL `-c 149 -f` + OpenDrop).
-2. **GitHub Actions end-to-end verification**: Run `build-kernel.yml` / `python3 scripts/porting-record.py check --device .` on the newly pushed commit and publish a clean `unixnu.lock`.
-3. **HiDPI multi-scale resolutions**: Add source layer scaling in `DpuProbe` / `NativeLegacyDisplay` beyond the fixed `3200×2136` canvas.
-4. **Upstream PRs**: Continue upstreaming `uke` improvements (UFS 4.0 MCQ, SM7675 LLCC, WCN6750 AWDL/coherent DMA, low-latency audio) to `Allenwdk/UniXNU-uke` and `UniXNU`.
-
----
-
 ## 4. Compliance & Disclaimer
 
-This repository follows [UniXNU](https://github.com/UniXNU/UniXNU) open-source compliance rules and **never distributes proprietary Apple or Qualcomm binaries** (IPSW, KDK, trust cache, Data seed, vendor firmware, or device backups).
+This repository follows UniXNU open-source compliance rules and **never distributes proprietary Apple or Qualcomm binaries** (IPSW, KDK, trust cache, Data seed, vendor firmware, or device backups).

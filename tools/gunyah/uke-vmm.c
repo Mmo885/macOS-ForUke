@@ -17,7 +17,9 @@
 #include <termios.h>
 #include <signal.h>
 #include <errno.h>
+#include <pthread.h>
 #include "uke_hv.h"
+#include "virtio_blk.h"
 
 #define PL011_BASE 0x09000000ULL
 #define PL011_SIZE 0x1000ULL
@@ -310,8 +312,11 @@ static size_t build_linux_fdt(uint8_t *out, size_t max_len,
                               uint64_t ipa_base, uint64_t ram_size,
                               uint64_t shm_ipa, uint64_t shm_size,
                               uint64_t initrd_start, uint64_t initrd_end,
-                              const char *bootargs) {
+                              const char *bootargs,
+                              uint32_t ncpus, int has_disk) {
     if (max_len < 4096) return 0;
+    if (ncpus < 1u) ncpus = 1u;
+    if (ncpus > UKE_GUNYAH_MAX_VCPUS) ncpus = UKE_GUNYAH_MAX_VCPUS;
     memset(out, 0, max_len);
     fdt_builder_t b = {out, 56u, max_len, {0}, 0};
 
@@ -336,12 +341,16 @@ static size_t build_linux_fdt(uint8_t *out, size_t max_len,
         fdt_begin(&b, "cpus");
             fdt_prop_u32(&b, "#address-cells", 1u);
             fdt_prop_u32(&b, "#size-cells", 0u);
-            fdt_begin(&b, "cpu@0");
-                fdt_prop_str(&b, "device_type", "cpu");
-                fdt_prop_str(&b, "compatible", "arm,armv8");
-                fdt_prop_u32(&b, "reg", 0u);
-                fdt_prop_str(&b, "enable-method", "psci");
-            fdt_end(&b);
+            for (uint32_t ci = 0; ci < ncpus; ++ci) {
+                char cname[16];
+                snprintf(cname, sizeof(cname), "cpu@%u", ci);
+                fdt_begin(&b, cname);
+                    fdt_prop_str(&b, "device_type", "cpu");
+                    fdt_prop_str(&b, "compatible", "arm,armv8");
+                    fdt_prop_u32(&b, "reg", ci);
+                    fdt_prop_str(&b, "enable-method", "psci");
+                fdt_end(&b);
+            }
         fdt_end(&b);
 
         fdt_begin(&b, "timer");
@@ -372,6 +381,20 @@ static size_t build_linux_fdt(uint8_t *out, size_t max_len,
             fdt_prop_str(&b, "status", "okay");
         fdt_end(&b);
 
+        if (has_disk) {
+            fdt_begin(&b, "virtio_mmio@a000000");
+                fdt_prop_str(&b, "compatible", "virtio,mmio");
+                fdt_prop_reg2x2(&b, "reg", UKE_VIRTIO_BLK_BASE, UKE_VIRTIO_BLK_SIZE);
+                uint8_t virq[12];
+                wr_be32(virq + 0, 0u);                   // GIC_SPI
+                wr_be32(virq + 4, UKE_VIRTIO_BLK_SPI);   // SPI 16
+                wr_be32(virq + 8, 1u);                   // IRQ_TYPE_EDGE_RISING
+                fdt_prop(&b, "interrupts", virq, sizeof(virq));
+                fdt_prop_u32(&b, "memory-region", 2u);
+                fdt_prop(&b, "dma-coherent", NULL, 0);
+            fdt_end(&b);
+        }
+
         fdt_begin(&b, "gunyah-vm-config");
             fdt_prop_str(&b, "image-name", "uke-linux");
             fdt_prop_str(&b, "vm-type", "aarch64-guest");
@@ -384,12 +407,32 @@ static size_t build_linux_fdt(uint8_t *out, size_t max_len,
                 fdt_prop_u64(&b, "size-min", ram_size);
                 fdt_prop_u64(&b, "size-max", ram_size);
             fdt_end(&b);
+            fdt_begin(&b, "interrupts");
+                fdt_prop_u32(&b, "config", 1u);
+            fdt_end(&b);
             fdt_begin(&b, "vcpus");
                 fdt_prop_str(&b, "affinity", "proxy");
                 fdt_prop_str(&b, "config", "/cpus");
                 fdt_prop_u32(&b, "sched-timeslice", 5000u);
                 fdt_prop_u32(&b, "sched-priority", 0xffffffffu);
             fdt_end(&b);
+            if (has_disk) {
+                fdt_begin(&b, "vdevices");
+                    fdt_prop_str(&b, "generate", "/hypervisor");
+                    fdt_begin(&b, "bell-10");
+                        fdt_prop_str(&b, "vdevice-type", "doorbell");
+                        fdt_prop_str(&b, "generate", "/hypervisor/bell-10");
+                        fdt_prop_u32(&b, "label", UKE_VIRTIO_BLK_BELL_LABEL);
+                        fdt_prop(&b, "peer-default", NULL, 0);
+                        fdt_prop(&b, "source-can-clear", NULL, 0);
+                        uint8_t birq[12];
+                        wr_be32(birq + 0, 0u);
+                        wr_be32(birq + 4, UKE_VIRTIO_BLK_SPI);
+                        wr_be32(birq + 8, 1u);
+                        fdt_prop(&b, "interrupts", birq, sizeof(birq));
+                    fdt_end(&b);
+                fdt_end(&b);
+            }
         fdt_end(&b);
 
         fdt_begin(&b, "reserved-memory");
@@ -402,6 +445,16 @@ static size_t build_linux_fdt(uint8_t *out, size_t max_len,
                 fdt_prop_u32(&b, "qcom,label", UKE_GUNYAH_SHM_LABEL);
                 fdt_prop_reg2x2(&b, "reg", shm_ipa, shm_size);
             fdt_end(&b);
+            if (has_disk) {
+                char dma_name[32];
+                snprintf(dma_name, sizeof(dma_name), "virtio_dma@%llx", (unsigned long long)shm_ipa);
+                fdt_begin(&b, dma_name);
+                    fdt_prop_u32(&b, "phandle", 2u);
+                    fdt_prop_str(&b, "compatible", "shared-dma-pool");
+                    fdt_prop(&b, "no-map", NULL, 0);
+                    fdt_prop_reg2x2(&b, "reg", shm_ipa, shm_size);
+                fdt_end(&b);
+            }
         fdt_end(&b);
 
         fdt_begin(&b, "chosen");
@@ -493,10 +546,160 @@ static uint8_t *read_file_all(const char *path, size_t *sz_out) {
     return buf;
 }
 
-static int run_vcpu_loop(uke_hv_vm_t *vm, uint64_t max_iters, int interactive, int verbose_mmio) {
-    pl011_t uart;
-    memset(&uart, 0, sizeof(uart));
-    uart.cr = 0x301u;
+typedef struct {
+    uke_hv_vm_t         *vm;
+    pl011_t              uart;
+    uke_virtio_blk_dev_t blk;
+    pthread_mutex_t      mmio_lock;
+    uint32_t             ncpus;
+    int                  interactive;
+    int                  verbose_mmio;
+    int                  has_doorbell;
+    uint64_t             max_iters;
+    volatile int         stop_all;
+    uint64_t             doorbell_irqs;
+    uint64_t             doorbell_errs;
+} vmm_rt_t;
+
+typedef struct {
+    vmm_rt_t *rt;
+    uint32_t  vcpu_idx;
+    uint64_t  iters;
+    uint64_t  mmio_r;
+    uint64_t  mmio_w;
+    uke_hv_vcpu_exit_t last_ex;
+    kern_return_t last_kr;
+} vcpu_worker_t;
+
+static void vblk_raise_irq(void *ctx) {
+    vmm_rt_t *rt = (vmm_rt_t *)ctx;
+    if (!rt || !rt->vm || !rt->has_doorbell) return;
+    int64_t herr = 0;
+    kern_return_t kr = uke_hv_doorbell_ring(rt->vm,
+                                            UKE_GUNYAH_BELL_BY_LABEL_BIT | UKE_VIRTIO_BLK_BELL_LABEL,
+                                            1ULL, &herr);
+    if (kr == KERN_SUCCESS && herr == 0) rt->doorbell_irqs++;
+    else rt->doorbell_errs++;
+}
+
+static void *vcpu_worker_main(void *arg) {
+    vcpu_worker_t *w = (vcpu_worker_t *)arg;
+    vmm_rt_t *rt = w->rt;
+    uint64_t in_d0 = 0, in_d1 = 0, in_d2 = 0;
+    uke_hv_vcpu_exit_t ex = {0};
+    kern_return_t kr = KERN_SUCCESS;
+
+    while (!g_stop_requested && !rt->stop_all &&
+           (rt->max_iters == 0 || w->iters < rt->max_iters)) {
+        w->iters++;
+        if (rt->ncpus > 1u) {
+            kr = uke_hv_vcpu_run_ex(rt->vm, w->vcpu_idx, in_d0, in_d1, in_d2, &ex);
+        } else {
+            kr = uke_hv_vcpu_run(rt->vm, in_d0, in_d1, in_d2, &ex);
+        }
+        in_d0 = in_d1 = in_d2 = 0;
+        if (kr != KERN_SUCCESS || ex.hyp_err != 0) break;
+
+        if (ex.state == UKE_GUNYAH_VCPU_READY) {
+            continue;
+        } else if (ex.state == UKE_GUNYAH_VCPU_MMIO_WRITE) {
+            w->mmio_w++;
+            uint64_t addr = ex.d0, sz = ex.d1, val = ex.d2;
+            if (rt->verbose_mmio && w->mmio_w <= 8) {
+                fprintf(stderr, "  [vcpu%u mmio-w #%llu] addr=0x%llx sz=%llu val=0x%llx\n",
+                        w->vcpu_idx, (unsigned long long)w->mmio_w, (unsigned long long)addr,
+                        (unsigned long long)sz, (unsigned long long)val);
+            }
+            pthread_mutex_lock(&rt->mmio_lock);
+            if (rt->blk.active && addr >= UKE_VIRTIO_BLK_BASE &&
+                addr < UKE_VIRTIO_BLK_BASE + UKE_VIRTIO_BLK_SIZE) {
+                uke_vblk_mmio_write(&rt->blk, addr - UKE_VIRTIO_BLK_BASE, sz, val);
+            } else if (rt->interactive && addr >= PL011_BASE && addr < PL011_BASE + 0x100ULL) {
+                uart8250_write(&rt->uart, (addr - PL011_BASE) >> 2, val);
+            } else if (addr >= PL011_BASE && addr < PL011_BASE + PL011_SIZE) {
+                pl011_write(&rt->uart, addr - PL011_BASE, val);
+            } else if (addr >= UART8250_BASE && addr < UART8250_BASE + UART8250_SIZE) {
+                uart8250_write(&rt->uart, addr - UART8250_BASE, val);
+            }
+            pthread_mutex_unlock(&rt->mmio_lock);
+            continue;
+        } else if (ex.state == UKE_GUNYAH_VCPU_MMIO_READ) {
+            w->mmio_r++;
+            uint64_t addr = ex.d0, sz = ex.d1;
+            uint64_t rval = 0;
+            pthread_mutex_lock(&rt->mmio_lock);
+            if (rt->blk.active && addr >= UKE_VIRTIO_BLK_BASE &&
+                addr < UKE_VIRTIO_BLK_BASE + UKE_VIRTIO_BLK_SIZE) {
+                rval = uke_vblk_mmio_read(&rt->blk, addr - UKE_VIRTIO_BLK_BASE, sz);
+            } else if (rt->interactive && addr >= PL011_BASE && addr < PL011_BASE + 0x100ULL) {
+                rval = uart8250_read(&rt->uart, (addr - PL011_BASE) >> 2);
+            } else if (addr >= PL011_BASE && addr < PL011_BASE + PL011_SIZE) {
+                rval = pl011_read(&rt->uart, addr - PL011_BASE);
+            } else if (addr >= UART8250_BASE && addr < UART8250_BASE + UART8250_SIZE) {
+                rval = uart8250_read(&rt->uart, addr - UART8250_BASE);
+            }
+            pthread_mutex_unlock(&rt->mmio_lock);
+            if (rt->verbose_mmio && w->mmio_r <= 8) {
+                fprintf(stderr, "  [vcpu%u mmio-r #%llu] addr=0x%llx sz=%llu -> 0x%llx\n",
+                        w->vcpu_idx, (unsigned long long)w->mmio_r, (unsigned long long)addr,
+                        (unsigned long long)sz, (unsigned long long)rval);
+            }
+            in_d0 = rval;
+            continue;
+        } else if (ex.state == UKE_GUNYAH_VCPU_SLEEPING || ex.state == UKE_GUNYAH_VCPU_BLOCKED) {
+            if (w->vcpu_idx == 0) {
+                pthread_mutex_lock(&rt->mmio_lock);
+                pl011_poll_stdin(&rt->uart);
+                pthread_mutex_unlock(&rt->mmio_lock);
+            }
+            usleep(1000);
+            continue;
+        } else if (ex.state == UKE_GUNYAH_VCPU_POWERED_OFF) {
+            if (w->vcpu_idx == 0) {
+                rt->stop_all = 1;
+                break;
+            }
+            // Secondary vCPU starts powered off until PSCI CPU_ON; poll gently until woken or stop_all
+            usleep(2000);
+            continue;
+        } else {
+            if (w->vcpu_idx == 0) rt->stop_all = 1;
+            break;
+        }
+    }
+    w->last_ex = ex;
+    w->last_kr = kr;
+    return NULL;
+}
+
+static int run_vcpu_loop(uke_hv_vm_t *vm, uint64_t max_iters, int interactive, int verbose_mmio,
+                         uint32_t ncpus, const char *disk_path, int has_doorbell) {
+    vmm_rt_t rt;
+    memset(&rt, 0, sizeof(rt));
+    rt.vm = vm;
+    rt.uart.cr = 0x301u;
+    rt.ncpus = (ncpus >= 1u && ncpus <= UKE_GUNYAH_MAX_VCPUS) ? ncpus : 1u;
+    rt.interactive = interactive;
+    rt.verbose_mmio = verbose_mmio;
+    rt.has_doorbell = has_doorbell;
+    rt.max_iters = max_iters;
+    pthread_mutex_init(&rt.mmio_lock, NULL);
+
+    if (disk_path && disk_path[0]) {
+        if (uke_vblk_init(&rt.blk, disk_path, vm->shm_va, vm->shm_ipa, vm->shm_size,
+                          vblk_raise_irq, &rt) != 0) {
+            fprintf(stderr, "uke-vmm: failed to open disk image %s\n", disk_path);
+            pthread_mutex_destroy(&rt.mmio_lock);
+            return 1;
+        }
+        printf("    virtio-blk attached: %s (%llu MiB, %llu sectors, %s, doorbell=%d)\n",
+               disk_path,
+               (unsigned long long)((rt.blk.capacity_sectors * 512ULL) >> 20),
+               (unsigned long long)rt.blk.capacity_sectors,
+               rt.blk.read_only ? "ro" : "rw",
+               has_doorbell);
+        fflush(stdout);
+    }
 
     if (interactive) {
         signal(SIGINT, on_signal);
@@ -504,81 +707,64 @@ static int run_vcpu_loop(uke_hv_vm_t *vm, uint64_t max_iters, int interactive, i
         setup_raw_tty();
     }
 
-    uint64_t in_d0 = 0, in_d1 = 0, in_d2 = 0;
-    uint64_t iters = 0, mmio_r = 0, mmio_w = 0;
-    uke_hv_vcpu_exit_t ex = {0};
-    kern_return_t kr = KERN_SUCCESS;
+    vcpu_worker_t workers[UKE_GUNYAH_MAX_VCPUS];
+    pthread_t tids[UKE_GUNYAH_MAX_VCPUS];
+    memset(workers, 0, sizeof(workers));
+    for (uint32_t i = 0; i < rt.ncpus; ++i) {
+        workers[i].rt = &rt;
+        workers[i].vcpu_idx = i;
+    }
+    for (uint32_t i = 1; i < rt.ncpus; ++i) {
+        pthread_create(&tids[i], NULL, vcpu_worker_main, &workers[i]);
+    }
 
-    while (!g_stop_requested && (max_iters == 0 || iters < max_iters)) {
-        iters++;
-        kr = uke_hv_vcpu_run(vm, in_d0, in_d1, in_d2, &ex);
-        in_d0 = in_d1 = in_d2 = 0;
-        if (kr != KERN_SUCCESS || ex.hyp_err != 0) break;
+    vcpu_worker_main(&workers[0]);
+    rt.stop_all = 1;
 
-        if (ex.state == UKE_GUNYAH_VCPU_READY) {
-            continue;
-        } else if (ex.state == UKE_GUNYAH_VCPU_MMIO_WRITE) {
-            mmio_w++;
-            uint64_t addr = ex.d0, sz = ex.d1, val = ex.d2;
-            if (verbose_mmio && mmio_w <= 8) {
-                fprintf(stderr, "  [mmio-w #%llu] addr=0x%llx sz=%llu val=0x%llx\n",
-                        (unsigned long long)mmio_w, (unsigned long long)addr,
-                        (unsigned long long)sz, (unsigned long long)val);
-            }
-            if (interactive && addr >= PL011_BASE && addr < PL011_BASE + 0x100ULL) {
-                uart8250_write(&uart, (addr - PL011_BASE) >> 2, val);
-            } else if (addr >= PL011_BASE && addr < PL011_BASE + PL011_SIZE) {
-                pl011_write(&uart, addr - PL011_BASE, val);
-            } else if (addr >= UART8250_BASE && addr < UART8250_BASE + UART8250_SIZE) {
-                uart8250_write(&uart, addr - UART8250_BASE, val);
-            }
-            continue;
-        } else if (ex.state == UKE_GUNYAH_VCPU_MMIO_READ) {
-            mmio_r++;
-            uint64_t addr = ex.d0, sz = ex.d1;
-            uint64_t rval = 0;
-            if (interactive && addr >= PL011_BASE && addr < PL011_BASE + 0x100ULL) {
-                rval = uart8250_read(&uart, (addr - PL011_BASE) >> 2);
-            } else if (addr >= PL011_BASE && addr < PL011_BASE + PL011_SIZE) {
-                rval = pl011_read(&uart, addr - PL011_BASE);
-            } else if (addr >= UART8250_BASE && addr < UART8250_BASE + UART8250_SIZE) {
-                rval = uart8250_read(&uart, addr - UART8250_BASE);
-            }
-            if (verbose_mmio && mmio_r <= 8) {
-                fprintf(stderr, "  [mmio-r #%llu] addr=0x%llx sz=%llu -> 0x%llx\n",
-                        (unsigned long long)mmio_r, (unsigned long long)addr,
-                        (unsigned long long)sz, (unsigned long long)rval);
-            }
-            in_d0 = rval;
-            continue;
-        } else if (ex.state == UKE_GUNYAH_VCPU_SLEEPING || ex.state == UKE_GUNYAH_VCPU_BLOCKED) {
-            pl011_poll_stdin(&uart);
-            usleep(1000);
-            continue;
-        } else {
-            break;
-        }
+    for (uint32_t i = 1; i < rt.ncpus; ++i) {
+        pthread_join(tids[i], NULL);
     }
 
     if (interactive) restore_tty();
+    uint64_t total_iters = 0, total_r = 0, total_w = 0;
+    for (uint32_t i = 0; i < rt.ncpus; ++i) {
+        total_iters += workers[i].iters;
+        total_r += workers[i].mmio_r;
+        total_w += workers[i].mmio_w;
+    }
     printf("\n[4] vcpu_run done: kr=0x%x hyp_err=%lld state=%llu iters=%llu mmio_r=%llu mmio_w=%llu uart_tx=%llu d0=0x%llx d1=0x%llx d2=0x%llx\n",
-           kr, (long long)ex.hyp_err, (unsigned long long)ex.state,
-           (unsigned long long)iters, (unsigned long long)mmio_r, (unsigned long long)mmio_w,
-           (unsigned long long)uart.tx_bytes,
-           (unsigned long long)ex.d0, (unsigned long long)ex.d1, (unsigned long long)ex.d2);
-    return (kr == KERN_SUCCESS) ? 0 : 1;
+           workers[0].last_kr, (long long)workers[0].last_ex.hyp_err,
+           (unsigned long long)workers[0].last_ex.state,
+           (unsigned long long)total_iters, (unsigned long long)total_r, (unsigned long long)total_w,
+           (unsigned long long)rt.uart.tx_bytes,
+           (unsigned long long)workers[0].last_ex.d0,
+           (unsigned long long)workers[0].last_ex.d1,
+           (unsigned long long)workers[0].last_ex.d2);
+    if (rt.blk.active) {
+        printf("    virtio-blk stats: reads=%llu writes=%llu flushes=%llu errs=%llu bell_irqs=%llu bell_errs=%llu\n",
+               (unsigned long long)rt.blk.ops_read, (unsigned long long)rt.blk.ops_write,
+               (unsigned long long)rt.blk.ops_flush, (unsigned long long)rt.blk.ops_err,
+               (unsigned long long)rt.doorbell_irqs, (unsigned long long)rt.doorbell_errs);
+        uke_vblk_close(&rt.blk);
+    }
+    pthread_mutex_destroy(&rt.mmio_lock);
+    return (workers[0].last_kr == KERN_SUCCESS) ? 0 : 1;
 }
 
 static int run_payload(const void *payload, size_t payload_len,
                        const void *dtb, size_t dtb_len,
                        const void *initrd, size_t initrd_len,
                        const char *bootargs,
-                       uint64_t mem_mb, uint64_t max_iters,
+                       uint64_t mem_mb, uint64_t shm_mb, uint32_t ncpus,
+                       const char *disk_path, uint64_t max_iters,
                        int is_linux, int verbose_mmio) {
     uke_hv_vm_t vm;
     uint8_t *auto_fdt = NULL;
+    int has_disk = (disk_path && disk_path[0]) ? 1 : 0;
     uint64_t ram_bytes = mem_mb * 1024ULL * 1024ULL;
-    kern_return_t kr = uke_hv_vm_create(&vm, ram_bytes, UKE_GUNYAH_DEFAULT_SHM_SIZE,
+    uint64_t shm_bytes = (shm_mb > 0) ? (shm_mb * 1024ULL * 1024ULL)
+                                      : (has_disk ? (4ULL * 1024ULL * 1024ULL) : UKE_GUNYAH_DEFAULT_SHM_SIZE);
+    kern_return_t kr = uke_hv_vm_create(&vm, ram_bytes, shm_bytes,
                                         UKE_GUNYAH_DEFAULT_IPA_BASE);
     if (kr != KERN_SUCCESS) {
         fprintf(stderr, "uke-vmm: CREATE_VM failed: 0x%x\n", kr);
@@ -632,7 +818,8 @@ static int run_payload(const void *payload, size_t payload_len,
             auto_fdt = (uint8_t *)malloc(0x10000u);
             dtb_len = build_linux_fdt(auto_fdt, 0x10000u, vm.ipa_base, vm.ram_size,
                                       vm.shm_ipa, vm.shm_size,
-                                      initrd_start, initrd_end, bootargs);
+                                      initrd_start, initrd_end, bootargs,
+                                      ncpus, has_disk);
             dtb = auto_fdt;
         }
         kr = uke_hv_vm_load(&vm, dtb_off, dtb, dtb_len);
@@ -657,16 +844,29 @@ static int run_payload(const void *payload, size_t payload_len,
                 (long long)(int16_t)(err_stage & 0xffffu));
         goto cleanup;
     }
-    printf("[3] VM started: vcpu_cap=0x%llx dtb_ipa=0x%llx shm_ipa=0x%llx\n",
+    uke_hv_vm_resources_t vmres = {0};
+    uint32_t actual_vcpus = 1u;
+    int has_doorbell = 0;
+    if (uke_hv_get_vm_resources(&vm, &vmres) == KERN_SUCCESS) {
+        if (vmres.vcpu_count >= 1u && vmres.vcpu_count <= UKE_GUNYAH_MAX_VCPUS) {
+            actual_vcpus = (uint32_t)vmres.vcpu_count;
+        }
+        has_doorbell = (vmres.doorbell_tx_count > 0) ? 1 : 0;
+    }
+    printf("[3] VM started: vcpu_cap=0x%llx dtb_ipa=0x%llx shm_ipa=0x%llx (vcpus=%u bells=%llu)\n",
            (unsigned long long)vm.vcpu_cap,
            (unsigned long long)vm.dtb_ipa,
-           (unsigned long long)vm.shm_ipa);
+           (unsigned long long)vm.shm_ipa,
+           actual_vcpus,
+           (unsigned long long)vmres.doorbell_tx_count);
     if (is_linux) {
         printf("--- Entering Gunyah Linux console (press Ctrl-A then X to exit) ---\n");
         fflush(stdout);
     }
 
-    run_vcpu_loop(&vm, max_iters, is_linux, verbose_mmio);
+    run_vcpu_loop(&vm, max_iters, is_linux, verbose_mmio,
+                  (ncpus < actual_vcpus) ? ncpus : actual_vcpus,
+                  disk_path, has_doorbell);
 
     if (!is_linux && vm.shm_va) {
         __sync_synchronize();
@@ -698,21 +898,30 @@ int main(int argc, char **argv) {
         return cmd_info();
     }
     if (strcmp(argv[1], "selftest") == 0) {
-        return run_payload(kSelftestStub, sizeof(kSelftestStub), NULL, 0, NULL, 0, NULL, 2, 32, 0, 0);
+        return run_payload(kSelftestStub, sizeof(kSelftestStub), NULL, 0, NULL, 0, NULL, 2, 0, 1, NULL, 32, 0, 0);
     }
     if ((strcmp(argv[1], "run") == 0 || strcmp(argv[1], "linux") == 0) && argc >= 3) {
         int is_linux = (strcmp(argv[1], "linux") == 0);
         const char *img_path = argv[2];
         const char *dtb_path = NULL;
         const char *initrd_path = NULL;
+        const char *disk_path = NULL;
         const char *cmdline = "earlycon=uart8250,mmio32,0x09000000 console=ttyS0,115200n8 rdinit=/init";
         uint64_t mem_mb = is_linux ? 64 : 2;
+        uint64_t shm_mb = 0;
+        uint32_t ncpus = 1u;
         uint64_t max_iters = is_linux ? 0 : 64;
         int verbose_mmio = is_linux ? 0 : 1;
 
         for (int i = 3; i < argc; ++i) {
             if (strcmp(argv[i], "--mem-mb") == 0 && i + 1 < argc) {
                 mem_mb = strtoull(argv[++i], NULL, 0);
+            } else if (strcmp(argv[i], "--shm-mb") == 0 && i + 1 < argc) {
+                shm_mb = strtoull(argv[++i], NULL, 0);
+            } else if (strcmp(argv[i], "--cpus") == 0 && i + 1 < argc) {
+                ncpus = (uint32_t)strtoul(argv[++i], NULL, 0);
+            } else if (strcmp(argv[i], "--disk") == 0 && i + 1 < argc) {
+                disk_path = argv[++i];
             } else if (strcmp(argv[i], "--dtb") == 0 && i + 1 < argc) {
                 dtb_path = argv[++i];
             } else if (strcmp(argv[i], "--initrd") == 0 && i + 1 < argc) {
@@ -733,7 +942,8 @@ int main(int argc, char **argv) {
         if (dtb_path && !dtb) { fprintf(stderr, "uke-vmm: cannot read %s\n", dtb_path); free(img); return 1; }
         if (initrd_path && !rd) { fprintf(stderr, "uke-vmm: cannot read %s\n", initrd_path); free(img); free(dtb); return 1; }
 
-        int rc = run_payload(img, img_len, dtb, dtb_len, rd, rd_len, cmdline, mem_mb, max_iters, is_linux, verbose_mmio);
+        int rc = run_payload(img, img_len, dtb, dtb_len, rd, rd_len, cmdline,
+                             mem_mb, shm_mb, ncpus, disk_path, max_iters, is_linux, verbose_mmio);
         free(img); free(dtb); free(rd);
         return rc;
     }
@@ -742,7 +952,7 @@ int main(int argc, char **argv) {
             "  %s info\n"
             "  %s selftest\n"
             "  %s run <payload.bin> [--mem-mb N] [--dtb file.dtb] [--iters N]\n"
-            "  %s linux <Image> [--initrd initramfs.cpio.gz] [--mem-mb 32] [--cmdline \"...\"]\n",
+            "  %s linux <Image> [--initrd initramfs.cpio.gz] [--mem-mb 64..512] [--cpus 1..4] [--disk rootfs.img] [--shm-mb N] [--cmdline \"...\"]\n",
             argv[0], argv[0], argv[0], argv[0]);
     return 1;
 }
