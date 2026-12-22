@@ -1510,7 +1510,7 @@ index 1ea6563..400c915 100644
      // emit_a740_fb_fetch_barrier (no CCU_INVALIDATE_COLOR, 1 WFI, dirty-gated coalescing).
      {
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index e35fd91..28ad81e 100644
+index e35fd91..caebb0e 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -1227,13 +1227,13 @@ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
@@ -1529,7 +1529,29 @@ index e35fd91..28ad81e 100644
  }
  #if NM_V2_HAS_AIR_REFLECTION_TYPES
  static inline BOOL nm_v2_tier2_argbuf_enabled(id<MTLDevice> airDev) {
-@@ -3830,6 +3830,8 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
+@@ -1421,8 +1421,19 @@ static void nm_v2_diag_logf(const char *fmt, ...) {
+     if (ln <= 0) return;
+     const size_t len = (size_t)ln < sizeof(line) ? (size_t)ln : (sizeof(line) - 1u);
+ 
+-    fputs(line, stderr);
+-    fflush(stderr);
++    static const bool sStderrDebug = []() -> bool {
++        const char *e = getenv("NATIVE_METAL_DEBUG");
++        return (e && e[0] != '\0' && strcmp(e, "0") != 0);
++    }();
++    const bool isErrorLine =
++        (strncmp(msg, "FAULT", 5) == 0) ||
++        (strstr(msg, "rc=-") != nullptr) ||
++        (strstr(msg, "FAIL") != nullptr) ||
++        (strstr(msg, "ERR") != nullptr);
++    if (sStderrDebug || isErrorLine) {
++        fputs(line, stderr);
++        fflush(stderr);
++    }
+     const uint32_t prev = sBytesWritten.fetch_add((uint32_t)len, std::memory_order_relaxed);
+     if (prev >= kMaxDiagBytes || sFileDenied.load(std::memory_order_relaxed)) return;
+ 
+@@ -3830,6 +3841,8 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
      _diagQueuedSubmitCount.store(0ULL, std::memory_order_relaxed);
      _baseLimitsFilled.store(false, std::memory_order_relaxed);
      _tier2HeapsReady.store(false, std::memory_order_relaxed);
@@ -1538,7 +1560,7 @@ index e35fd91..28ad81e 100644
      if (_ioSurfaceMaintQueue) {
          _ioSurfaceSweepTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _ioSurfaceMaintQueue);
          if (_ioSurfaceSweepTimer) {
-@@ -8991,8 +8993,14 @@ nmv2_ios_root_unlocked:
+@@ -8991,8 +9004,14 @@ nmv2_ios_root_unlocked:
      if (_tier2TexHeap.token_id == 0) {
          const uint64_t texBytes = (uint64_t)kTier2MaxTexSlots * 64ULL;
          if (nm_v2_resource_alloc(_dev, NM_RES_DESCRIPTOR_POOL, texBytes, 4096, NM_FMT_NONE,
@@ -1555,7 +1577,7 @@ index e35fd91..28ad81e 100644
              return NO;
          }
          // Fill all slots (especially permanently reserved slot 0) with a valid Mesa Turnip
-@@ -9011,8 +9019,14 @@ nmv2_ios_root_unlocked:
+@@ -9011,8 +9030,14 @@ nmv2_ios_root_unlocked:
      if (_tier2SmpHeap.token_id == 0) {
          const uint64_t smpBytes = (uint64_t)kTier2MaxSmpSlots * 64ULL;
          if (nm_v2_resource_alloc(_dev, NM_RES_DESCRIPTOR_POOL, smpBytes, 4096, NM_FMT_NONE,
@@ -1572,7 +1594,7 @@ index e35fd91..28ad81e 100644
              return NO;
          }
          // Fill all sampler slots (especially reserved slot 0) with a valid default A740 sampler
-@@ -9048,6 +9062,7 @@ nmv2_ios_root_unlocked:
+@@ -9048,6 +9073,7 @@ nmv2_ios_root_unlocked:
              memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)s * 64ULL, nullTex, 64u);
              texZeroed = YES;
              _tier2TexFreeSlots.push_back(s);
@@ -1580,7 +1602,7 @@ index e35fd91..28ad81e 100644
          }
      }
      if (texZeroed) {
-@@ -9067,6 +9082,7 @@ nmv2_ios_root_unlocked:
+@@ -9067,6 +9093,7 @@ nmv2_ios_root_unlocked:
              memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)s * 64ULL, nullSmp, 64u);
              smpZeroed = YES;
              _tier2SmpFreeSlots.push_back(s);
@@ -1588,7 +1610,7 @@ index e35fd91..28ad81e 100644
          }
      }
      if (smpZeroed) {
-@@ -9091,6 +9107,7 @@ nmv2_ios_root_unlocked:
+@@ -9091,6 +9118,7 @@ nmv2_ios_root_unlocked:
          } else {
              return 0u;
          }
@@ -1596,7 +1618,7 @@ index e35fd91..28ad81e 100644
          memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, dwords, 64u);
          nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
                                          _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
-@@ -9133,6 +9150,7 @@ nmv2_ios_root_unlocked:
+@@ -9133,6 +9161,7 @@ nmv2_ios_root_unlocked:
          } else {
              return 0u;
          }
@@ -1604,7 +1626,7 @@ index e35fd91..28ad81e 100644
          memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, dwords, 64u);
          nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
                                          _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
-@@ -9160,7 +9178,16 @@ nmv2_ios_root_unlocked:
+@@ -9160,7 +9189,16 @@ nmv2_ios_root_unlocked:
      }
  }
  - (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp {
@@ -1622,7 +1644,7 @@ index e35fd91..28ad81e 100644
          return NO;
      }
      if (outTex) *outTex = _tier2TexHeap;
-@@ -14611,12 +14638,9 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok)
+@@ -14611,12 +14649,9 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok)
              }
          }
      }
@@ -1638,7 +1660,7 @@ index e35fd91..28ad81e 100644
  }
  - (uint64_t)allocationID {
      NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.token_id; }
-@@ -17085,7 +17109,8 @@ static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId) {
+@@ -17085,7 +17120,8 @@ static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId) {
          if (e != nullptr && e[0] != '\0') return (strcmp(e, "0") == 0) ? 1 : 0;
          return -1;
      }();
@@ -1648,7 +1670,7 @@ index e35fd91..28ad81e 100644
  }
  
  static inline BOOL nm_v2_multimip_ubwc_enabled(void) {
-@@ -21932,12 +21957,18 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
+@@ -21932,12 +21968,18 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
      fn->_idivUboCount = src->_idivUboCount;
      memcpy(fn->_idivUboSlots, src->_idivUboSlots, sizeof(fn->_idivUboSlots));
      memcpy(fn->_idivUboOffsets, src->_idivUboOffsets, sizeof(fn->_idivUboOffsets));
@@ -1667,7 +1689,7 @@ index e35fd91..28ad81e 100644
  #endif
      return fn;
  }
-@@ -22857,7 +22888,9 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice>
+@@ -22857,7 +22899,9 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice>
              }
          }
      }
@@ -1678,7 +1700,7 @@ index e35fd91..28ad81e 100644
  }
  - (uint64_t)gpuHandle { return [self gpuResourceID]._impl; }
  - (uint64_t)gpuAddress { return 0; }
-@@ -26921,7 +26954,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -26921,7 +26965,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
              }
          };
          auto ensureCpuReadable = [&](NMV2Buffer *b) {
@@ -1691,7 +1713,7 @@ index e35fd91..28ad81e 100644
              ensureResCpuReadable(b->_res);
          };
          // Deduplicate kernel BO lease pinning (`nm_v2_batch_use_resource`) per (batch, token_id) so
-@@ -27084,7 +27121,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -27084,7 +27132,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
              NmV2CommandBatch *patchBatch = p.batch ? p.batch : _batch;
              uint32_t *dstDesc = reinterpret_cast<uint32_t *>(
                  (uint8_t *)p.descPool->_res.cpu_ptr + p.dstDescByteOff);
@@ -1701,7 +1723,7 @@ index e35fd91..28ad81e 100644
              const uint8_t *srcBase = p.buf
                  ? (const uint8_t *)p.buf->_res.cpu_ptr
                  : (p.tbuf ? (const uint8_t *)p.tbuf->_res.cpu_ptr : nullptr);
-@@ -27096,7 +27134,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -27096,7 +27145,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                  memcpy(&va, srcBase + p.bufOff + p.fieldOff, sizeof(va));
              }
              if (va != 0ULL && p.hasDyn) {
@@ -1711,7 +1733,7 @@ index e35fd91..28ad81e 100644
                  const uint8_t *dBase = p.dynBuf
                      ? (const uint8_t *)p.dynBuf->_res.cpu_ptr
                      : (p.dynTBuf ? (const uint8_t *)p.dynTBuf->_res.cpu_ptr : nullptr);
-@@ -27224,7 +27263,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -27224,7 +27274,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                      flushDirectPatches();
                  }
                  curPatchBatch = patchBatch;
@@ -1721,7 +1743,7 @@ index e35fd91..28ad81e 100644
                  const uint8_t *srcBase = p.buf
                      ? (const uint8_t *)p.buf->_res.cpu_ptr
                      : (p.tbuf ? (const uint8_t *)p.tbuf->_res.cpu_ptr : nullptr);
-@@ -27236,7 +27276,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -27236,7 +27287,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                      memcpy(&va, srcBase + p.bufOff + p.fieldOff, sizeof(va));
                  }
                  if (va != 0ULL && p.hasDyn) {
@@ -1731,7 +1753,7 @@ index e35fd91..28ad81e 100644
                      const uint8_t *dBase = p.dynBuf
                          ? (const uint8_t *)p.dynBuf->_res.cpu_ptr
                          : (p.dynTBuf ? (const uint8_t *)p.dynTBuf->_res.cpu_ptr : nullptr);
-@@ -34005,22 +34046,44 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -34005,22 +34057,44 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
          }
      }
  
@@ -1784,7 +1806,7 @@ index e35fd91..28ad81e 100644
  
      uint32_t dpWords[16] = {};
      uint32_t dpVec4 = 0u;
-@@ -36438,14 +36501,25 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -36438,14 +36512,25 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
      if (!_tier2HeapsBound) {
          NMV2DeviceState *devSt = nm_v2_cb_device_state(_cmdBuf);
          NmV2ResourceInfo t2Tex{}, t2Smp{};
@@ -1817,7 +1839,7 @@ index e35fd91..28ad81e 100644
      }
  
      NmV2ShaderUboBinding extraUbos[kNMV2MaxDirectUbos * 2u];
-@@ -38463,6 +38537,7 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -38463,6 +38548,7 @@ static inline Class nm_v2_device_superclass(void) {
  
  - (NSString *)name {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -1825,7 +1847,7 @@ index e35fd91..28ad81e 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
          ? @"Qualcomm Adreno 750 (NativeMetal V2)"
          : @"Qualcomm Adreno 740 (NativeMetal V2)";
-@@ -38511,6 +38586,7 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -38511,6 +38597,7 @@ static inline Class nm_v2_device_superclass(void) {
  - (uint64_t)featureProfile { return 10002; }
  - (NSString *)productName {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -1833,7 +1855,23 @@ index e35fd91..28ad81e 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
          ? @"Qualcomm Adreno 750"
          : @"Qualcomm Adreno 740";
-@@ -47345,6 +47421,57 @@ extern "C" uint8_t *nm_v2_host_test_poison_shared_desc_arena(id<MTLDevice> devic
+@@ -38987,9 +39074,12 @@ static inline Class nm_v2_device_superclass(void) {
+ }
+ - (NSUInteger)maxBufferLength {
+     NMV2DeviceState *st = nm_v2_state(self);
+-    return (st && st->_devInfo.max_bo_bytes)
+-        ? (NSUInteger)st->_devInfo.max_bo_bytes
+-        : (512u * 1024u * 1024u);
++    constexpr NSUInteger kMaxSafeBuf = 512u * 1024u * 1024u;
++    if (st && st->_devInfo.max_bo_bytes) {
++        const uint64_t bo = st->_devInfo.max_bo_bytes;
++        return (bo < (uint64_t)kMaxSafeBuf) ? (NSUInteger)bo : kMaxSafeBuf;
++    }
++    return kMaxSafeBuf;
+ }
+ - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
+ - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
+@@ -47345,6 +47435,57 @@ extern "C" uint8_t *nm_v2_host_test_poison_shared_desc_arena(id<MTLDevice> devic
      }
      return base;
  }
