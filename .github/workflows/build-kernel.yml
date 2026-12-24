@@ -54,7 +54,7 @@ env:
 
 jobs:
   kernel:
-    runs-on: macos-latest
+    runs-on: macos-26
     timeout-minutes: 240
     env:
       # The Linux-portability patch adds a hostcompat shim for non-Apple hosts;
@@ -207,7 +207,10 @@ jobs:
           retention-days: 14
 
   full:
-    runs-on: macos-latest
+    # Only the shipping defconfig needs the full pass; a bootstrap_defconfig
+    # dispatch is the first-console kernel and must not queue four more hours.
+    if: inputs.defconfig == 'uke-full_defconfig' || inputs.defconfig == 'uke-full-plus_defconfig' || inputs.defconfig == 'uke-gpu_defconfig' || inputs.defconfig == 'uke-gpu-userland_defconfig'
+    runs-on: macos-26
     timeout-minutes: 240
     env:
       HOST_COMPAT_CFLAGS: ''
