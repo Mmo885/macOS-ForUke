@@ -19,7 +19,6 @@ zzzzzzz-last-panic-print.patch
 zzzzzzzzzzz-uke-trustcache-headers.patch
 # zzzzzzzzzzz-uke-vm-alloc-log.patch
 zzzzzzzzzzzz-uke-gpu-sandbox-client-grant.patch
-zzzzzzzzzzzz-uke-gpu-addon-stage-log.patch
 
 # kext-vtable-padding: the kexts this kernel loads come from a Mac kernelcache, whose classes carry
 # OSMetaClassDeclareReservedUnused() slots. XNU emits those only for XNU_TARGET_OS_OSX, and this
@@ -248,7 +247,6 @@ zzzzzzzzzz-sheng-sigp-reinit-assert.patch
 
 # macos-corebrightness-physical-blcontrol: return hv_vmm_present=0 to corebrightnessd so
 # macOS CoreBrightness drives AppleARMBacklight directly without a polling userspace bridge.
-../xnu-12377/macos-corebrightness-physical-blcontrol.patch
 
 # uke-idle-timer-rearm: bound idle_proximate_timer_wfe under Gunyah vGIC and rearm the
 # virtual timer instead of asserting ipending==true (prevents silent panic on sleep resume).
