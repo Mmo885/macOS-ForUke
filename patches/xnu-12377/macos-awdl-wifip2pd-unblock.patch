@@ -1,11 +1,13 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7581,7 +7581,7 @@
+@@ -7761,8 +7761,8 @@
   * (-[MobileActivationMacOS getUCRTDEPEnrollmentState:]) and the login stopped in MCXMechanism:login (macOS run41/run42). Without
   * the stand-in the exec fails with EPERM as before.
   */
+-static const char native_deny_exec_default[] = "/usr/libexec/mobileactivationd,/usr/libexec/cryptexd,/usr/libexec/wifip2pd";
 -static TUNABLE_STR(native_deny_exec, 256, "deny-exec", "/usr/libexec/mobileactivationd,/usr/libexec/cryptexd,/usr/libexec/wifip2pd");
++static const char native_deny_exec_default[] = "/usr/libexec/mobileactivationd,/usr/libexec/cryptexd";
 +static TUNABLE_STR(native_deny_exec, 256, "deny-exec", "/usr/libexec/mobileactivationd,/usr/libexec/cryptexd");
+ static TUNABLE(uint32_t, native_awdl_enable, "awdl", 0);
  static bool
  native_exec_denied(struct vnode *vp)
- {
